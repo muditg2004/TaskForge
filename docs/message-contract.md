@@ -9,7 +9,7 @@ Management declares the following durable resources. Both exchanges are direct a
 | taskforge.jobs.exchange | job.execute | taskforge.jobs.execute.queue |
 | taskforge.jobs.dlx | job.rejected | taskforge.jobs.dlq |
 
-The execution queue sets x-dead-letter-exchange to taskforge.jobs.dlx and x-dead-letter-routing-key to job.rejected. No TTL or length limit is configured. There are no application consumers in Milestone 3. Ready messages will accumulate. Monitor disk usage. A single broker with persistent storage provides no replication or protection against volume loss.
+The execution queue sets x-dead-letter-exchange to taskforge.jobs.dlx and x-dead-letter-routing-key to job.rejected. No TTL or length limit is configured. Worker replicas compete for deliveries. Ready messages accumulate while workers are disabled. A single broker with persistent storage provides no replication or protection against volume loss.
 
 ## JSON message
 
@@ -45,7 +45,22 @@ The relay claims one event at a time and processes at most ten per poll by defau
 
 Before scheduler commit, a crash rolls back both writes. After commit, a pending event survives restart. A crash after claiming leaves an expiring claim. Losing database access after sending or crashing between broker acceptance and recording success can cause duplicate delivery. Expired ownership can be reclaimed directly.
 
-Delivery is at least once. The claim token fences PostgreSQL writes only. A stale publisher can still send to RabbitMQ after expiry. Future workers must check dispatch versions and atomically claim eligible jobs. External effects will need idempotency.
+Delivery is at least once. The publisher claim token fences PostgreSQL writes only. A stale publisher can still send to RabbitMQ after expiry. Worker claims fence database transitions. External effects will still need idempotency.
+
+## Consumer decisions
+
+Workers parse raw JSON and require the six v1 fields, canonical UUIDs, positive integral dispatchVersion, UTC occurredAt and an AMQP message ID matching eventId. The outbox row must match the event ID, job ID, event type, version and stored JSON. Publication status is deliberately ignored because delivery can precede the relay's final database commit.
+
+| Observation | Manual disposition |
+| --- | --- |
+| Malformed envelope, unsupported contract or unknown/mismatched dispatch | Reject without requeue to route to the DLQ |
+| Verified older dispatch, already claimed or finished job | Acknowledge without starting another attempt |
+| Handler success or terminal failure | Acknowledge after the job and attempt commit |
+| Stale completion ownership | Discard the fenced result and acknowledge the stale delivery |
+| Database exception or uncertain commit | Wait one second, then negatively acknowledge with requeue |
+| Interrupted handler | Restore interrupt status and negatively acknowledge with requeue |
+
+A requeued delivery verifies the database again. If the claim committed, RUNNING prevents a second execution. A crash between claim and completion, lost ownership or failed completion can therefore leave RUNNING indefinitely. Worker lease recovery and heartbeats are planned for Milestone 6. Handler failures are terminal until Milestone 5. No cancellation is implemented.
 
 ## Inspection
 

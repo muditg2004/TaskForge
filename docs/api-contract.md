@@ -1,6 +1,6 @@
 # Jobs API v1
 
-Management accepts JSON at http://127.0.0.1:8080/api/v1/jobs. Swagger UI is at /swagger-ui/index.html. New submissions return PENDING. Later reads and idempotent replays can show QUEUED once the scheduler records durable dispatch intent. This state does not establish broker confirmation or execution. Future jobs wait until PostgreSQL time reaches nextRunAt. On dispatch nextRunAt becomes null and attemptCount stays unchanged. Execution and cancellation remain unavailable.
+Management accepts JSON at http://127.0.0.1:8080/api/v1/jobs. Swagger UI is at /swagger-ui/index.html. New submissions return PENDING. Later reads and idempotent replays show the current state. Future jobs wait until PostgreSQL time reaches nextRunAt. At QUEUED, nextRunAt becomes null and attemptCount stays unchanged. A worker claim increments attemptCount and creates a RUNNING attempt. Poll GET by UUID for SUCCEEDED or FAILED. Cancellation is unavailable.
 
 ## Submit
 
@@ -40,7 +40,15 @@ All three GET operations return 200 on success. A job contains id, type, payload
 
 Lists return content, page, size, totalElements and totalPages. Status is an optional exact [job state](database-schema.md). Pages start at 0, size defaults to 20 (1–100), and the offset must fit a signed 32-bit integer. Sort order is createdAt descending then id descending. New inserts can shift subsequent pages.
 
-History returns an array ordered by ascending attemptNumber. Each entry has id, jobId, attemptNumber, workerId, status, startedAt, finishedAt, errorMessage and durationMs. Existing jobs currently return [].
+History returns an array ordered by ascending attemptNumber. Each entry has id, jobId, attemptNumber, workerId, status, startedAt, finishedAt, errorMessage and durationMs. Before a claim the array is empty. A RUNNING attempt has no finish time or duration yet.
+
+## Execution results
+
+- DEMO_TASK sleeps for durationMs. If attemptNumber is at most failUntilAttempt, execution fails with the fixed error "DEMO_TASK configured failure". The example above therefore fails on attempt 1. Use failUntilAttempt 0 for success, e.g. `{"durationMs":2000,"attemptNumber":1}`.
+- REPORT_GENERATION returns `{"recordCount":2,"sum":200.50,"minimum":80.00,"maximum":120.50}` for the example records. Arithmetic uses BigDecimal. JSON number formatting may omit trailing zeros. Empty input is rejected at submission with 400 and treated as invalid by the handler.
+- DATA_VALIDATION returns `{"total":1,"valid":0,"invalid":1,"findings":[{"index":0,"code":"BLANK_ID"},{"index":0,"code":"NEGATIVE_AMOUNT"}]}` for a single record with a blank ID and negative amount. Findings use zero-based input order, ID first. A record with two findings counts once as invalid. These findings yield SUCCEEDED.
+
+On success result contains the report. On failure result is null and lastError and the attempt errorMessage contain a sanitized description. Both terminal states set completedAt. maxAttempts remains a claim ceiling. No automatic execution retries, heartbeats or expired worker lease recovery are available. A lost worker can leave a RUNNING job.
 
 ## Errors
 

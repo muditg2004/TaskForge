@@ -1,0 +1,58 @@
+package com.taskforge.worker;
+
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.rabbitmq.client.Channel;
+import com.taskforge.core.JobExecutionRequested;
+import com.taskforge.core.JobType;
+import org.junit.jupiter.api.Test;
+import org.springframework.amqp.core.Message;
+import org.springframework.dao.DataAccessResourceFailureException;
+
+import java.time.Instant;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.*;
+
+class ExecutionConsumerTest {
+    private final ExecutionStore store = mock(ExecutionStore.class);
+    private final HandlerRegistry registry = mock(HandlerRegistry.class);
+    private final DispatchMessage decoder = mock(DispatchMessage.class);
+    private final Channel channel = mock(Channel.class);
+    private final Message message = new Message(new byte[0]);
+    private final ExecutionConsumer consumer = new ExecutionConsumer(decoder, store, registry, new WorkerIdentity("test"));
+    private final JobExecutionRequested event = JobExecutionRequested.create(UUID.randomUUID(), 1, Instant.now());
+    private final ExecutionStore.Claim claim = new ExecutionStore.Claim(event, JobType.DEMO_TASK,
+            JsonNodeFactory.instance.objectNode().put("durationMs", 0), 1, UUID.randomUUID());
+
+    ExecutionConsumerTest() {
+        when(decoder.decode(message)).thenReturn(event);
+        when(store.claim(event)).thenReturn(Optional.of(claim));
+        when(registry.get(JobType.DEMO_TASK)).thenReturn(new DemoTaskHandler());
+    }
+
+    @Test
+    void completionFailureIsNotRecordedAsHandlerFailureOrAcknowledged() throws Exception {
+        when(store.finish(eq(claim), any(), isNull())).thenThrow(new DataAccessResourceFailureException("test"));
+        consumer.onMessage(message, channel);
+        verify(store).finish(eq(claim), any(), isNull());
+        verify(store, never()).finish(any(), any(), anyString());
+        verify(channel).basicNack(0, false, true);
+        verifyNoMoreInteractions(channel);
+    }
+
+    @Test
+    void interruptionRestoresFlagWithoutRecordingFailure() throws Exception {
+        Thread.currentThread().interrupt();
+        try {
+            consumer.onMessage(message, channel);
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        } finally {
+            Thread.interrupted();
+        }
+        verify(store, never()).finish(any(), any(), any());
+        verify(channel).basicNack(0, false, true);
+        verifyNoMoreInteractions(channel);
+    }
+}

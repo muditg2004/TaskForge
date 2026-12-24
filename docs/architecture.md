@@ -20,8 +20,16 @@ PostgreSQL holds the authoritative state machine. Two Spring scheduling threads 
 
 PostgreSQL time drives eligibility and ownership expiry. A fresh UUID fences each publication attempt. If the database is unavailable after sending, the relay leaves the claim recoverable by expiry. Multiple instances can make progress concurrently without a distributed lock. A stale publisher can still send to RabbitMQ, so delivery is at least once. See the [message contract and crash windows](message-contract.md).
 
-## Planned execution model
+## Worker execution
 
-Workers will check dispatch versions and atomically claim eligible jobs. They will run predefined handlers outside the claim transaction, renew leases and guard completion with the lease token. Recovery can redispatch expired claims with a new version. Stale messages and stale completions must leave current state intact.
+Each replica uses a fixed number of Spring AMQP consumers sharing the classic execution queue. A listener validates the envelope and AMQP ID. The first short transaction checks the durable dispatch, then conditionally updates QUEUED to RUNNING with a matching version and attempts remaining. PostgreSQL serializes competing updates. Only the winner increments attempt_count, assigns its stable worker identity, obtains a fresh UUID token and sets lease expiry by database time. Inserting the RUNNING attempt is part of this transaction.
+
+The listener invokes a registered JobType handler synchronously outside the transaction. Only the database supplies input. A second short transaction writes the result or a fixed failure description, clears ownership and updates exactly one matching attempt. The SQL checks RUNNING, dispatch version, attempt number, owner, token and unexpired database lease. A mismatched attempt rolls back the job write. Database timestamps drive duration and completion. The listener acknowledges only after the transactional method returns or a verified duplicate or stale delivery is identified.
+
+Independent jobs can overlap on one or multiple replicas. Worker integration tests use the canonical V1 migration with disposable PostgreSQL and a test-only RabbitMQ topology. They cover conflicting claims, transactional rollback, stale ownership, invalid messages, terminal results and overlapping execution. Unit tests cover decimal precision, validation findings, interruption and persistence errors.
+
+## Remaining limitations
+
+Worker leases are fixed. There is no heartbeat or expired-lease recovery yet. After a crash, interruption or failed completion write, RUNNING can persist even after RabbitMQ redelivery because only QUEUED jobs can be claimed. Handler failures are terminal. Cancellation is unavailable. Future recovery must redispatch with a new version.
 
 Retries will use durable deadlines and exponential backoff. Cancellation will compete through conditional state transitions. Acknowledgements follow durable decisions. External effects still need idempotency because a crash may occur between an effect and recording completion.

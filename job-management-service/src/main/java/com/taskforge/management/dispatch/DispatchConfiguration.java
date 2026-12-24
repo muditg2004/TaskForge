@@ -11,7 +11,7 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 @EnableConfigurationProperties({SchedulerSettings.class, OutboxSettings.class})
 class DispatchConfiguration {
     static final String EXCHANGE = "taskforge.jobs.exchange";
-    static final String QUEUE = "taskforge.jobs.execute.queue";
+    static final String QUEUE = com.taskforge.core.JobExecutionRequested.QUEUE;
     static final String ROUTE = "job.execute";
     static final String DLX = "taskforge.jobs.dlx";
     static final String DLQ = "taskforge.jobs.dlq";
