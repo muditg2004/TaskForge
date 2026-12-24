@@ -14,9 +14,13 @@ Compose waits for both infrastructure services and then for management health be
 
 Shared storage makes conditional updates and transaction boundaries straightforward. It couples deployments to schema compatibility and puts pressure on database connections as worker counts grow. Use backward-compatible migrations as the schema evolves.
 
-## Planned execution model
+## Scheduling and publication
 
-PostgreSQL will hold the authoritative state machine. The scheduler will move due work to a dispatchable state and insert an outbox record in one transaction. Publishing separately avoids a distributed transaction but allows duplicate sends if the publisher crashes after publishing. RabbitMQ will carry at-least-once notifications.
+PostgreSQL holds the authoritative state machine. Two Spring scheduling threads independently invoke the dispatcher and relay. A short transaction locks eligible jobs with SKIP LOCKED, marks them QUEUED and inserts immutable events. QUEUED means durable intent. A separate relay claims one event per transaction, releases the connection, waits for RabbitMQ confirmation and checks for returns. A new transaction finalizes the event or schedules a publication retry.
+
+PostgreSQL time drives eligibility and ownership expiry. A fresh UUID fences each publication attempt. If the database is unavailable after sending, the relay leaves the claim recoverable by expiry. Multiple instances can make progress concurrently without a distributed lock. A stale publisher can still send to RabbitMQ, so delivery is at least once. See the [message contract and crash windows](message-contract.md).
+
+## Planned execution model
 
 Workers will check dispatch versions and atomically claim eligible jobs. They will run predefined handlers outside the claim transaction, renew leases and guard completion with the lease token. Recovery can redispatch expired claims with a new version. Stale messages and stale completions must leave current state intact.
 

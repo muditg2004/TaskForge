@@ -10,8 +10,8 @@ attempt_count starts at zero and cannot exceed max_attempts (default 3, range 1â
 
 | Status | Meaning |
 | --- | --- |
-| PENDING | Accepted and waiting for dispatch. Only state written in Milestone 2. |
-| QUEUED | Dispatch recorded for delivery. |
+| PENDING | Accepted and waiting for dispatch. |
+| QUEUED | Durable dispatch intent committed. Broker publication can still be pending. |
 | RUNNING | Claimed by a worker. |
 | RETRY_WAIT | Waiting for a retry deadline. |
 | SUCCEEDED | Completed successfully. |
@@ -28,4 +28,4 @@ job_id references jobs. Each positive attempt_number is unique per job. worker_i
 
 job_id references jobs. Each nonnegative dispatch_version is unique per job. event_type, object payload, created_at and next_publish_at describe delivery. Status accepts PENDING, PUBLISHING or PUBLISHED. publish_attempts starts at zero and cannot be negative. claim_token, claim_expires_at, published_at and last_error are nullable. Indexes cover (status, next_publish_at) and (status, claim_expires_at).
 
-Attempts and outbox events remain empty until later milestones.
+The scheduler increments jobs.dispatch_version, clears next_run_at and inserts the matching PENDING outbox event atomically. The relay increments publish_attempts when claiming, including expired PUBLISHING claims. It conditionally records PUBLISHED or resets to PENDING with a new next_publish_at. Both writes check the token and expiry. The immutable payload is described in the [message contract](message-contract.md). Execution attempts remain empty. V1 is unchanged.

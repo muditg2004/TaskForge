@@ -1,6 +1,6 @@
 # Jobs API v1
 
-Management accepts JSON at http://127.0.0.1:8080/api/v1/jobs. Swagger UI is at /swagger-ui/index.html. Jobs are persisted and stay PENDING even when their scheduled time passes. No execution or cancellation is available.
+Management accepts JSON at http://127.0.0.1:8080/api/v1/jobs. Swagger UI is at /swagger-ui/index.html. New submissions return PENDING. Later reads and idempotent replays can show QUEUED once the scheduler records durable dispatch intent. This state does not establish broker confirmation or execution. Future jobs wait until PostgreSQL time reaches nextRunAt. On dispatch nextRunAt becomes null and attemptCount stays unchanged. Execution and cancellation remain unavailable.
 
 ## Submit
 

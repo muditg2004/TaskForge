@@ -40,7 +40,18 @@ services:
     build:
       context: .
       dockerfile: job-management-service/Dockerfile
-    environment: *app
+    environment:
+      <<: *app
+      SCHEDULER_ENABLED: "${SCHEDULER_ENABLED:-true}"
+      SCHEDULER_INTERVAL_MS: "${SCHEDULER_INTERVAL_MS:-1000}"
+      SCHEDULER_BATCH_SIZE: "${SCHEDULER_BATCH_SIZE:-100}"
+      OUTBOX_ENABLED: "${OUTBOX_ENABLED:-true}"
+      OUTBOX_INTERVAL_MS: "${OUTBOX_INTERVAL_MS:-1000}"
+      OUTBOX_MAX_EVENTS: "${OUTBOX_MAX_EVENTS:-10}"
+      OUTBOX_CLAIM_MS: "${OUTBOX_CLAIM_MS:-30000}"
+      OUTBOX_CONFIRM_TIMEOUT_MS: "${OUTBOX_CONFIRM_TIMEOUT_MS:-5000}"
+      OUTBOX_INITIAL_RETRY_MS: "${OUTBOX_INITIAL_RETRY_MS:-1000}"
+      OUTBOX_MAX_RETRY_MS: "${OUTBOX_MAX_RETRY_MS:-60000}"
     depends_on:
       <<: *dependencies
     ports: ["127.0.0.1:8080:8080"]

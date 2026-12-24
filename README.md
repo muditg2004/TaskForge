@@ -1,9 +1,9 @@
 # TaskForge
 Distributed job scheduling and execution platform built with Java, Spring Boot, PostgreSQL and RabbitMQ.
 
-## Milestone 2
+## Milestone 3
 
-Management accepts and persists jobs in PostgreSQL. **Jobs stay PENDING and are not yet executed.** Submit, retrieve, list and inspect empty execution history through the [jobs API](docs/api-contract.md). See the [database schema](docs/database-schema.md) for state definitions and constraints.
+Management persists submissions as PENDING. The scheduler moves eligible jobs to QUEUED and records a durable dispatch intent in PostgreSQL. A separate relay publishes to RabbitMQ. **QUEUED does not guarantee broker publication. Jobs are not executed yet.** See the [jobs API](docs/api-contract.md), [database schema](docs/database-schema.md) and [message contract](docs/message-contract.md).
 
 After starting Compose, try this in PowerShell.
 
@@ -14,9 +14,28 @@ Invoke-RestMethod "$jobs/$($job.id)"
 Invoke-RestMethod "$jobs/$($job.id)/attempts"
 ```
 
-Management initializes Flyway and serves Swagger UI. Both applications validate the schema and expose health and info. Workers have independent identities and internal HTTP ports. Scheduling, dispatch, consumers and cancellation remain planned.
+Management initializes Flyway and serves Swagger UI. Both applications validate the schema and expose health and info. Workers have independent identities and internal HTTP ports. They do not consume messages. Due jobs from previous runs are eligible on startup. Messages accumulate in the execution queue until a future milestone introduces consumers.
 
-The planned flow is submission → PostgreSQL → scheduled transactional outbox → RabbitMQ → workers → PostgreSQL. Delivery will be at least once. See [architecture and trade-offs](docs/architecture.md) and the [eight milestones](docs/development-plan.md).
+Delivery is at least once. See [architecture and trade-offs](docs/architecture.md) and the [eight milestones](docs/development-plan.md).
+
+### Management polling settings
+
+Compose reads these overrides from the environment or .env. Direct JVM launches use process variables. Intervals are fixed delays after each poll completes. The scheduler and relay use independent threads.
+
+| Variable | Default | Meaning |
+| --- | ---: | --- |
+| SCHEDULER_ENABLED | true | Dispatch eligible jobs |
+| SCHEDULER_INTERVAL_MS | 1000 | Delay between scheduler polls |
+| SCHEDULER_BATCH_SIZE | 100 | Maximum jobs per transaction |
+| OUTBOX_ENABLED | true | Publish and reclaim outbox events |
+| OUTBOX_INTERVAL_MS | 1000 | Delay between relay polls |
+| OUTBOX_MAX_EVENTS | 10 | Maximum publications per cycle |
+| OUTBOX_CLAIM_MS | 30000 | Ownership duration |
+| OUTBOX_CONFIRM_TIMEOUT_MS | 5000 | Confirmation wait |
+| OUTBOX_INITIAL_RETRY_MS | 1000 | First retry delay |
+| OUTBOX_MAX_RETRY_MS | 60000 | Retry cap |
+
+Numeric values must be positive. The claim must exceed the confirmation timeout. Allow headroom for connecting and database writes. The retry cap must be at least the initial delay. Disable both pollers to inspect submissions in PENDING, or disable just the relay to inspect unpublished events.
 
 ## Run with Docker
 

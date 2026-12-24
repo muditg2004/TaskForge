@@ -22,7 +22,17 @@ spring:
     hibernate:
       ddl-auto: validate
     open-in-view: false
+  task:
+    scheduling:
+      pool:
+        size: 2
   rabbitmq:
+    connection-timeout: 5s
+    requested-heartbeat: 10s
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    template:
+      mandatory: true
     host: ${RABBITMQ_HOST:localhost}
     port: ${RABBITMQ_PORT:5672}
     username: ${RABBITMQ_DEFAULT_USER:taskforge}
@@ -30,6 +40,19 @@ spring:
   flyway:
     enabled: true
     locations: classpath:db/migration
+taskforge:
+  scheduler:
+    enabled: ${SCHEDULER_ENABLED:true}
+    interval-ms: ${SCHEDULER_INTERVAL_MS:1000}
+    batch-size: ${SCHEDULER_BATCH_SIZE:100}
+  outbox:
+    enabled: ${OUTBOX_ENABLED:true}
+    interval-ms: ${OUTBOX_INTERVAL_MS:1000}
+    max-events: ${OUTBOX_MAX_EVENTS:10}
+    claim-ms: ${OUTBOX_CLAIM_MS:30000}
+    confirm-timeout-ms: ${OUTBOX_CONFIRM_TIMEOUT_MS:5000}
+    initial-retry-ms: ${OUTBOX_INITIAL_RETRY_MS:1000}
+    max-retry-ms: ${OUTBOX_MAX_RETRY_MS:60000}
 management:
   endpoints:
     web:
