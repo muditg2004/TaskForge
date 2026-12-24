@@ -1,9 +1,20 @@
 # TaskForge
 Distributed job scheduling and execution platform built with Java, Spring Boot, PostgreSQL and RabbitMQ.
 
-## Milestone 1
+## Milestone 2
 
-The two applications start, connect to shared infrastructure and expose health and info. Management initializes Flyway and serves Swagger UI. Workers have independent identities and internal HTTP ports. There are no job tables, endpoints, queues, consumers or execution features yet.
+Management accepts and persists jobs in PostgreSQL. **Jobs stay PENDING and are not yet executed.** Submit, retrieve, list and inspect empty execution history through the [jobs API](docs/api-contract.md). See the [database schema](docs/database-schema.md) for state definitions and constraints.
+
+After starting Compose, try this in PowerShell.
+
+```powershell
+$jobs = 'http://127.0.0.1:8080/api/v1/jobs'
+$job = Invoke-RestMethod -Method Post -Uri $jobs -ContentType 'application/json' -Body '{"type":"DEMO_TASK","payload":{"durationMs":2000}}'
+Invoke-RestMethod "$jobs/$($job.id)"
+Invoke-RestMethod "$jobs/$($job.id)/attempts"
+```
+
+Management initializes Flyway and serves Swagger UI. Both applications validate the schema and expose health and info. Workers have independent identities and internal HTTP ports. Scheduling, dispatch, consumers and cancellation remain planned.
 
 The planned flow is submission → PostgreSQL → scheduled transactional outbox → RabbitMQ → workers → PostgreSQL. Delivery will be at least once. See [architecture and trade-offs](docs/architecture.md) and the [eight milestones](docs/development-plan.md).
 
@@ -51,9 +62,9 @@ Direct JVM launches read process variables. Export any customized values from .e
 
 ## Repository and versions
 
-- taskforge-core is a plain shared JAR with no business code.
+- taskforge-core is a plain JAR containing shared entities, enums and repository interfaces.
 - job-management-service and worker-service build executable JARs and separate images from the repository root.
-- database/migration is the single SQL source. Maven copies SQL into management at db/migration. Rebuild after adding migrations. The directory starts empty.
+- database/migration is the single SQL source. Maven copies V1 into management at db/migration and into worker test resources only. Rebuild after adding migrations.
 - docs contains the design and roadmap. scripts is reserved for development tooling. .github/workflows runs verification on pushes and pull requests.
 
 Maven Wrapper 3.3.4 selects Maven 3.9.16. Spring Boot 3.5.13 manages Spring Data 2025.0.10, Actuator, AMQP, PostgreSQL JDBC 42.7.10, Flyway 11.7.2, JUnit Jupiter 5.12.2 and Surefire/Failsafe 3.5.5. Springdoc is 2.8.16 and Testcontainers is 1.21.4. Containers use Temurin 21.0.10+7 Alpine, PostgreSQL 17.8 and RabbitMQ 4.1.8 management.

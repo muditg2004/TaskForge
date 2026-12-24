@@ -2,7 +2,13 @@
 
 ## Foundation
 
-Management and worker processes each use Spring MVC to serve Actuator. Only management exposes OpenAPI and runs Flyway. Both use a plain core JAR and have independent connection pools to the same PostgreSQL database and RabbitMQ broker. Neither executable depends on the other. Core reserves a package for future shared contracts.
+Management and worker processes each use Spring MVC to serve Actuator. Only management exposes OpenAPI and runs Flyway. Both use a plain core JAR and have independent connection pools to the same PostgreSQL database and RabbitMQ broker. Neither executable depends on the other. Both explicitly scan core for shared JPA entities and repositories and validate the [schema](database-schema.md). Worker tests load V1 directly into disposable PostgreSQL before startup. Each worker resolves its identity once for logs and application use.
+
+## Submission and reads
+
+Management validates the [request](api-contract.md), materializes defaults and hashes canonical JSON. A READ COMMITTED transaction uses JDBC to insert a PENDING job with ON CONFLICT (idempotency_key) DO NOTHING. The unique index arbitrates concurrent submissions. PostgreSQL waits for an in-flight winner. After a conflict, a separate JPA query receives a fresh statement snapshot and compares the committed hash. Equivalent submissions replay the job and conflicting inputs return 409. Null keys remain independent. JDBC and JPA participate in the same transaction.
+
+Job reads use dedicated response records. Listing uses stable descending creation time and UUID order. No submission writes attempts or outbox rows, sends AMQP messages or runs handlers.
 
 Compose waits for both infrastructure services and then for management health before starting workers. Outside Compose, start management first. Health includes database and broker probes. A broker outage can therefore mark both services unhealthy even when database access still works.
 

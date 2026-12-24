@@ -19,7 +19,7 @@ spring:
   flyway:
     enabled: false
 taskforge:
-  worker-id: ${WORKER_ID:${random.uuid}}
+  worker-id: ${WORKER_ID:${taskforge.generated-id}}
 management:
   endpoints:
     web:

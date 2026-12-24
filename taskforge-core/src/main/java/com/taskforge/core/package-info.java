@@ -1,2 +1,2 @@
-/** Shared TaskForge contracts will live here as milestones introduce them. */
+/** Shared PostgreSQL mappings and repository contracts. */
 package com.taskforge.core;

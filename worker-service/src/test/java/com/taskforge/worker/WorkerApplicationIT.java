@@ -19,7 +19,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class WorkerApplicationIT {
     @Container
-    static final PostgreSQLContainer<?> db = new PostgreSQLContainer<>("postgres:17.8");
+    static final PostgreSQLContainer<?> db = new PostgreSQLContainer<>("postgres:17.8")
+            .withInitScript("V1__create_taskforge_schema.sql");
 
     @Container
     static final RabbitMQContainer broker = new RabbitMQContainer("rabbitmq:4.1.8-management");
@@ -44,6 +45,11 @@ class WorkerApplicationIT {
         assertThat(jdbc.queryForObject(
                 "select to_regclass('public.flyway_schema_history') is not null", Boolean.class))
                 .isFalse();
-        assertThat(context.getEnvironment().getProperty("taskforge.worker-id")).isNotBlank();
+        var identity = context.getBean(WorkerIdentity.class);
+        assertThat(identity.id()).isNotBlank().isEqualTo(context.getEnvironment().getProperty("taskforge.worker-id"));
+        assertThat(context.getBean(WorkerIdentity.class)).isSameAs(identity);
+        assertThat(context.getBean(com.taskforge.core.JobRepository.class)).isNotNull();
+        assertThat(context.getBean(jakarta.persistence.EntityManagerFactory.class)
+                .getMetamodel().getEntities()).hasSize(3);
     }
 }
