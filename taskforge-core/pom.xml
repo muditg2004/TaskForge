@@ -1,0 +1,9 @@
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>com.taskforge</groupId>
+    <artifactId>taskforge</artifactId>
+    <version>1.0.0</version>
+  </parent>
+  <artifactId>taskforge-core</artifactId>
+</project>

@@ -1,0 +1,70 @@
+x-db: &db
+  POSTGRES_DB: ${POSTGRES_DB:-taskforge}
+  POSTGRES_USER: ${POSTGRES_USER:-taskforge}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local_db}
+x-mq: &mq
+  RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-taskforge}
+  RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:-local_mq}
+x-app: &app
+  <<: [*db, *mq]
+  DB_HOST: postgres
+  RABBITMQ_HOST: rabbitmq
+x-dependencies: &dependencies
+  postgres:
+    condition: service_healthy
+  rabbitmq:
+    condition: service_healthy
+services:
+  postgres:
+    image: postgres:17.8
+    environment: *db
+    ports: ["127.0.0.1:5432:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", 'pg_isready -h localhost -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  rabbitmq:
+    image: rabbitmq:4.1.8-management
+    hostname: rabbitmq
+    environment: *mq
+    ports: ["127.0.0.1:5672:5672", "127.0.0.1:15672:15672"]
+    volumes: ["mqdata:/var/lib/rabbitmq"]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 10s
+      timeout: 8s
+      retries: 15
+  job-management-service:
+    build:
+      context: .
+      dockerfile: job-management-service/Dockerfile
+    environment: *app
+    depends_on:
+      <<: *dependencies
+    ports: ["127.0.0.1:8080:8080"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 30s
+  worker-service:
+    build:
+      context: .
+      dockerfile: worker-service/Dockerfile
+    environment: *app
+    depends_on:
+      <<: *dependencies
+      job-management-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 30s
+volumes:
+  pgdata:
+  mqdata:

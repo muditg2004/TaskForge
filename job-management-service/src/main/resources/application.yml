@@ -1,0 +1,30 @@
+server:
+  port: 8080
+spring:
+  application:
+    name: job-management-service
+  datasource:
+    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${POSTGRES_DB:taskforge}
+    username: ${POSTGRES_USER:taskforge}
+    password: ${POSTGRES_PASSWORD:local_db}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+  rabbitmq:
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    username: ${RABBITMQ_DEFAULT_USER:taskforge}
+    password: ${RABBITMQ_DEFAULT_PASS:local_mq}
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+logging:
+  structured:
+    format:
+      console: ecs

@@ -1,0 +1,17 @@
+# Architecture
+
+## Foundation
+
+Management and worker processes each use Spring MVC to serve Actuator. Only management exposes OpenAPI and runs Flyway. Both use a plain core JAR and have independent connection pools to the same PostgreSQL database and RabbitMQ broker. Neither executable depends on the other. Core reserves a package for future shared contracts.
+
+Compose waits for both infrastructure services and then for management health before starting workers. Outside Compose, start management first. Health includes database and broker probes. A broker outage can therefore mark both services unhealthy even when database access still works.
+
+Shared storage makes conditional updates and transaction boundaries straightforward. It couples deployments to schema compatibility and puts pressure on database connections as worker counts grow. Use backward-compatible migrations as the schema evolves.
+
+## Planned execution model
+
+PostgreSQL will hold the authoritative state machine. The scheduler will move due work to a dispatchable state and insert an outbox record in one transaction. Publishing separately avoids a distributed transaction but allows duplicate sends if the publisher crashes after publishing. RabbitMQ will carry at-least-once notifications.
+
+Workers will check dispatch versions and atomically claim eligible jobs. They will run predefined handlers outside the claim transaction, renew leases and guard completion with the lease token. Recovery can redispatch expired claims with a new version. Stale messages and stale completions must leave current state intact.
+
+Retries will use durable deadlines and exponential backoff. Cancellation will compete through conditional state transitions. Acknowledgements follow durable decisions. External effects still need idempotency because a crash may occur between an effect and recording completion.
