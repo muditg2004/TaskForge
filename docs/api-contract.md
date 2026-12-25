@@ -48,7 +48,13 @@ History returns an array ordered by ascending attemptNumber. Each entry has id, 
 - REPORT_GENERATION returns `{"recordCount":2,"sum":200.50,"minimum":80.00,"maximum":120.50}` for the example records. Arithmetic uses BigDecimal. JSON number formatting may omit trailing zeros. Empty input is rejected at submission with 400 and treated as invalid by the handler.
 - DATA_VALIDATION returns `{"total":1,"valid":0,"invalid":1,"findings":[{"index":0,"code":"BLANK_ID"},{"index":0,"code":"NEGATIVE_AMOUNT"}]}` for a single record with a blank ID and negative amount. Findings use zero-based input order, ID first. A record with two findings counts once as invalid. These findings yield SUCCEEDED.
 
-On success result contains the report. On failure result is null and lastError and the attempt errorMessage contain a sanitized description. Both terminal states set completedAt. maxAttempts remains a claim ceiling. No automatic execution retries, heartbeats or expired worker lease recovery are available. A lost worker can leave a RUNNING job.
+## Retry behavior
+
+maxAttempts includes the first execution. With failUntilAttempt=2 and maxAttempts=3 the example fails twice and succeeds on attempt 3. With failUntilAttempt=3 it fails three times and stops. A budget of 1 permits no retry.
+
+Poll the same job ID throughout. During RETRY_WAIT the failed attempt is already visible in history, lastError contains a sanitized description, nextRunAt is the earliest eligible time and completedAt and result are null. The default waits are 1, 2, 4, 8, 16, 32, then 60 seconds. Actual start times also include polling and delivery time. Only a successful claim increments attemptCount.
+
+Success clears lastError and nextRunAt, persists the final result and preserves earlier FAILED attempts. Invalid stored payloads, unclassified handler errors and exhausted retry budgets produce terminal FAILED with no nextRunAt. Both terminal states set completedAt. There are no worker heartbeats, expired lease recovery or cancellation. A lost worker can leave a RUNNING job.
 
 ## Errors
 

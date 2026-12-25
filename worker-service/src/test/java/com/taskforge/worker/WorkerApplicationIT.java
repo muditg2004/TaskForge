@@ -3,7 +3,9 @@ package com.taskforge.worker;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.taskforge.core.JobExecutionRequested;
 import com.rabbitmq.client.Channel;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
+import org.springframework.amqp.rabbit.listener.SimpleMessageListenerContainer;
 import org.springframework.amqp.core.*;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.boot.test.context.TestConfiguration;
@@ -35,7 +37,8 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import static org.assertj.core.api.Assertions.assertThat;
 
 @Testcontainers
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = {"taskforge.retry.initial-delay-ms=250", "taskforge.retry.max-delay-ms=1000"})
 class WorkerApplicationIT {
     private static final String QUEUE = JobExecutionRequested.QUEUE;
     private static final String DLQ = "taskforge.jobs.dlq";
@@ -158,14 +161,14 @@ class WorkerApplicationIT {
     void refusesMismatchedAndExpiredLeasesAndRollsBackMissingAttempt() throws Exception {
         var event = demo(0);
         var claim = store.claim(event).orElseThrow();
-        var wrong = new ExecutionStore.Claim(event, claim.type(), claim.payload(), 1, UUID.randomUUID());
-        assertThat(store.finish(wrong, mapper.createObjectNode(), null)).isEmpty();
+        var wrong = new ExecutionStore.Claim(event, claim.type(), claim.payload(), 1, claim.maxAttempts(), UUID.randomUUID());
+        assertThat(store.finish(wrong, ExecutionOutcome.success(mapper.createObjectNode()))).isEmpty();
         sql.update("UPDATE job_execution_attempts SET lease_token=gen_random_uuid() WHERE job_id=?", event.jobId());
-        assertThatThrownBy(() -> store.finish(claim, mapper.createObjectNode(), null))
+        assertThatThrownBy(() -> store.finish(claim, ExecutionOutcome.success(mapper.createObjectNode())))
                 .isInstanceOf(IllegalStateException.class);
         assertThat(status(event)).isEqualTo("RUNNING");
         sql.update("UPDATE jobs SET lease_expires_at=now()-interval '1 second' WHERE id=?", event.jobId());
-        assertThat(store.finish(claim, null, "failed")).isEmpty();
+        assertThat(store.finish(claim, ExecutionOutcome.demoFailure())).isEmpty();
         assertThat(status(event)).isEqualTo("RUNNING");
     }
 
@@ -180,6 +183,7 @@ class WorkerApplicationIT {
         var validation = fixture("DATA_VALIDATION", """
                 {"records":[{"id":" ","amount":-1}]}
                 """);
+        sql.update("UPDATE jobs SET max_attempts=1 WHERE id=?", failure.jobId());
         for (var event : java.util.List.of(failure, report, validation)) rabbit.send(QUEUE, message(event));
         finished(failure, "FAILED");
         finished(report, "SUCCEEDED");
@@ -218,6 +222,176 @@ class WorkerApplicationIT {
         assertThat(sql.queryForObject("""
                 SELECT max(started_at) < min(finished_at) FROM job_execution_attempts WHERE job_id IN (?,?)
                 """, Boolean.class, first.jobId(), second.jobId())).isTrue();
+    }
+
+    @AfterAll
+    static void stopBeforeBrokerTeardown(@Autowired SimpleMessageListenerContainer listener) {
+        listener.stop();
+    }
+
+    @Test
+    void competingRetryClaimsCreateOnlyOneNewAttempt() throws Exception {
+        var first = retryFixture(1, 3);
+        rabbit.send(QUEUE, message(first));
+        expectStatus(first, "RETRY_WAIT");
+        var retry = redispatch(first);
+        var barrier = new java.util.concurrent.CyclicBarrier(2);
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            java.util.concurrent.Callable<Boolean> compete = () -> {
+                barrier.await(5, TimeUnit.SECONDS);
+                return store.claim(retry).isPresent();
+            };
+            var one = pool.submit(compete);
+            var two = pool.submit(compete);
+            assertThat(java.util.List.of(one.get(10, TimeUnit.SECONDS), two.get(10, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(true, false);
+        }
+        assertThat(sql.queryForList("""
+                SELECT status FROM job_execution_attempts WHERE job_id=? ORDER BY attempt_number
+                """, String.class, first.jobId())).containsExactly("FAILED", "RUNNING");
+    }
+
+    private JobExecutionRequested retryFixture(int failUntil, int budget) throws Exception {
+        var event = fixture("DEMO_TASK", """
+                {"durationMs":10,"failUntilAttempt":%d}
+                """.formatted(failUntil));
+        sql.update("UPDATE jobs SET max_attempts=? WHERE id=?", budget, event.jobId());
+        return event;
+    }
+
+    // Management has its own dispatcher integration test. Simulate only its committed
+    // retry handoff in this isolated worker database, respecting the database deadline.
+    private JobExecutionRequested redispatch(JobExecutionRequested prior) throws Exception {
+        await().atMost(10, TimeUnit.SECONDS).until(() -> sql.queryForObject(
+                "SELECT next_run_at <= now() FROM jobs WHERE id=?", Boolean.class, prior.jobId()));
+        var event = JobExecutionRequested.create(prior.jobId(), prior.dispatchVersion() + 1,
+                Instant.now().truncatedTo(ChronoUnit.MICROS));
+        String body = mapper.writeValueAsString(event);
+        tx.executeWithoutResult(ignored -> {
+            assertThat(sql.update("""
+                    UPDATE jobs SET status='QUEUED',dispatch_version=dispatch_version+1,next_run_at=NULL
+                    WHERE id=? AND status='RETRY_WAIT' AND dispatch_version=? AND next_run_at<=now()
+                    """, event.jobId(), prior.dispatchVersion())).isOne();
+            sql.update("""
+                    INSERT INTO outbox_events(id,job_id,dispatch_version,event_type,payload,status,next_publish_at,created_at)
+                    VALUES(?,?,?,?,CAST(? AS jsonb),'PUBLISHED',now(),now())
+                    """, event.eventId(), event.jobId(), event.dispatchVersion(), event.eventType(), body);
+        });
+        return event;
+    }
+
+    private void expectStatus(JobExecutionRequested event, String expected) {
+        await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> assertThat(status(event)).isEqualTo(expected));
+    }
+
+    private void verifyDuplicate(JobExecutionRequested event, String expected, int count) throws Exception {
+        var channel = mock(Channel.class);
+        consumer.onMessage(message(event), channel);
+        verify(channel).basicAck(0, false);
+        assertThat(status(event)).isEqualTo(expected);
+        assertThat(sql.queryForObject("SELECT count(*) FROM job_execution_attempts WHERE job_id=?",
+                Integer.class, event.jobId())).isEqualTo(count);
+    }
+
+    @Test
+    void retriesTwiceAndPreservesHistoryUnderDuplicateDelivery() throws Exception {
+        var first = retryFixture(2, 3);
+        rabbit.send(QUEUE, message(first));
+        expectStatus(first, "RETRY_WAIT");
+        verifyDuplicate(first, "RETRY_WAIT", 1);
+        assertThat(sql.queryForObject("""
+                SELECT next_run_at = updated_at + interval '250 milliseconds' AND completed_at IS NULL
+                  AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL
+                  AND result IS NULL AND last_error IS NOT NULL AND attempt_count=1
+                FROM jobs WHERE id=?
+                """, Boolean.class, first.jobId())).isTrue();
+
+        var second = redispatch(first);
+        verifyDuplicate(first, "QUEUED", 1);
+        rabbit.send(QUEUE, message(second));
+        rabbit.send(QUEUE, message(second));
+        expectStatus(second, "RETRY_WAIT");
+        assertThat(sql.queryForObject("""
+                SELECT next_run_at = updated_at + interval '500 milliseconds' AND attempt_count=2
+                FROM jobs WHERE id=?
+                """, Boolean.class, first.jobId())).isTrue();
+
+        var last = redispatch(second);
+        rabbit.send(QUEUE, message(last));
+        expectStatus(last, "SUCCEEDED");
+        verifyDuplicate(first, "SUCCEEDED", 3);
+        verifyDuplicate(last, "SUCCEEDED", 3);
+        assertThat(sql.queryForObject("""
+                SELECT result->>'attemptNumber'='3' AND last_error IS NULL AND next_run_at IS NULL
+                  AND completed_at IS NOT NULL AND lease_token IS NULL AND attempt_count=3
+                FROM jobs WHERE id=?
+                """, Boolean.class, first.jobId())).isTrue();
+        assertThat(sql.queryForList("""
+                SELECT status FROM job_execution_attempts WHERE job_id=? AND finished_at IS NOT NULL
+                  AND duration_ms IS NOT NULL ORDER BY attempt_number
+                """, String.class, first.jobId())).containsExactly("FAILED", "FAILED", "SUCCEEDED");
+    }
+
+    @Test
+    void stopsAtAttemptBudgetAndIgnoresTerminalReplays() throws Exception {
+        var first = retryFixture(3, 3);
+        var current = first;
+        for (int i = 1; i <= 3; i++) {
+            rabbit.send(QUEUE, message(current));
+            expectStatus(current, i == 3 ? "FAILED" : "RETRY_WAIT");
+            if (i < 3) current = redispatch(current);
+        }
+        verifyDuplicate(first, "FAILED", 3);
+        verifyDuplicate(current, "FAILED", 3);
+        assertThat(sql.queryForObject("""
+                SELECT attempt_count=max_attempts AND completed_at IS NOT NULL AND next_run_at IS NULL
+                  AND last_error IS NOT NULL AND result IS NULL AND lease_token IS NULL FROM jobs WHERE id=?
+                """, Boolean.class, first.jobId())).isTrue();
+        assertThat(sql.queryForList("SELECT status FROM job_execution_attempts WHERE job_id=?",
+                String.class, first.jobId())).containsExactly("FAILED", "FAILED", "FAILED");
+    }
+
+    @Test
+    void invalidPersistedInputNeverRetries() throws Exception {
+        var event = fixture("DEMO_TASK", "{\"durationMs\":\"bad\"}");
+        rabbit.send(QUEUE, message(event));
+        finished(event, "FAILED");
+        assertThat(sql.queryForObject("SELECT last_error FROM jobs WHERE id=?", String.class, event.jobId()))
+                .isEqualTo("Invalid persisted payload");
+    }
+
+    @Test
+    void failedRetryPersistenceRollsBackAndNacks() throws Exception {
+        var event = retryFixture(1, 3);
+        sql.execute("ALTER TABLE job_execution_attempts ADD CONSTRAINT reject_retry_test "
+                + "CHECK (job_id <> '" + event.jobId() + "' OR status <> 'FAILED')");
+        try {
+            var channel = mock(Channel.class);
+            consumer.onMessage(message(event), channel);
+            verify(channel).basicNack(0, false, true);
+            verifyNoMoreInteractions(channel);
+            assertThat(sql.queryForObject("""
+                    SELECT j.status='RUNNING' AND a.status='RUNNING' AND j.lease_token=a.lease_token
+                      AND j.next_run_at IS NULL AND j.last_error IS NULL AND a.finished_at IS NULL
+                    FROM jobs j JOIN job_execution_attempts a ON j.id=a.job_id WHERE j.id=?
+                    """, Boolean.class, event.jobId())).isTrue();
+        } finally {
+            sql.execute("ALTER TABLE job_execution_attempts DROP CONSTRAINT reject_retry_test");
+        }
+    }
+
+    @Test
+    void expiredOrWrongOwnerCannotScheduleRetry() throws Exception {
+        var event = retryFixture(1, 3);
+        var claim = store.claim(event).orElseThrow();
+        var other = new ExecutionStore.Claim(event, claim.type(), claim.payload(), claim.number(),
+                claim.maxAttempts(), UUID.randomUUID());
+        assertThat(store.finish(other, ExecutionOutcome.demoFailure())).isEmpty();
+        sql.update("UPDATE jobs SET lease_expires_at=now() WHERE id=?", event.jobId());
+        assertThat(store.finish(claim, ExecutionOutcome.demoFailure())).isEmpty();
+        assertThat(status(event)).isEqualTo("RUNNING");
+        assertThat(sql.queryForObject("SELECT next_run_at IS NULL FROM jobs WHERE id=?",
+                Boolean.class, event.jobId())).isTrue();
     }
 
     @Container

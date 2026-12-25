@@ -19,6 +19,9 @@ spring:
   flyway:
     enabled: false
 taskforge:
+  retry:
+    initial-delay-ms: ${RETRY_INITIAL_DELAY_MS:1000}
+    max-delay-ms: ${RETRY_MAX_DELAY_MS:60000}
   worker:
     enabled: ${WORKER_ENABLED:true}
     concurrency: ${WORKER_CONCURRENCY:4}

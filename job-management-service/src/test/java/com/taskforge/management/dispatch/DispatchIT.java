@@ -117,6 +117,26 @@ class DispatchIT {
     }
 
     @Test
+    void retryWaitRequiresDatabaseDeadlineAndCreatesFreshDispatch() {
+        var first = dispatchOne();
+        jdbc.update("""
+                UPDATE jobs SET status='RETRY_WAIT', attempt_count=1, next_run_at=now()+interval '1 hour'
+                WHERE id=?
+                """, first.jobId());
+        assertThat(dispatcher.dispatch()).isEmpty();
+        assertThat(event()).containsEntry("id", first.eventId());
+        jdbc.update("UPDATE jobs SET next_run_at=now() WHERE id=?", first.jobId());
+        var second = dispatcher.dispatch().getFirst();
+        assertThat(second.jobId()).isEqualTo(first.jobId());
+        assertThat(second.eventId()).isNotEqualTo(first.eventId());
+        assertThat(second.dispatchVersion()).isEqualTo(first.dispatchVersion() + 1);
+        assertThat(jdbc.queryForList("SELECT id FROM outbox_events WHERE job_id=? ORDER BY dispatch_version",
+                UUID.class, first.jobId())).containsExactly(first.eventId(), second.eventId());
+        assertThat(jdbc.queryForObject("SELECT attempt_count FROM jobs WHERE id=?", Integer.class, first.jobId()))
+                .isOne();
+    }
+
+    @Test
     void limitsBatchesInDueOrder() {
         UUID last = job(0);
         job(-10);

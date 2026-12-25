@@ -13,12 +13,18 @@ attempt_count starts at zero and cannot exceed max_attempts (default 3, range 1â
 | PENDING | Accepted and waiting for dispatch. |
 | QUEUED | Durable dispatch intent committed. Broker publication can still be pending. |
 | RUNNING | Claimed by a worker. |
-| RETRY_WAIT | Waiting for a retry deadline. |
+| RETRY_WAIT | Failed attempt committed. The same job awaits next_run_at with remaining budget. |
 | SUCCEEDED | Completed successfully. |
 | FAILED | Terminal failure. |
 | CANCELLED | Cancelled before completion. |
 
 Indexes cover (status, next_run_at), (status, lease_expires_at) and (created_at, id). PostgreSQL can scan the last index backward for newest-first pagination.
+
+### Execution retry transaction
+
+A retryable failure with attempt_count below max_attempts stores next_run_at = PostgreSQL statement time + capped exponential delay. The transaction updates last_error, clears result, completed_at and lease fields, and closes the matching attempt as FAILED with the same finish time used to compute the deadline. Exhaustion and non-retryable failures instead set FAILED and completed_at with a null deadline. Success sets SUCCEEDED and clears last_error and next_run_at. Only a claim increments attempt_count.
+
+Each retry reuses jobs.id. Dispatch increments dispatch_version and writes a new outbox UUID. The unique (job_id, dispatch_version) constraint protects dispatch intent. Conditional claims and the unique (job_id, attempt_number) constraint protect history. Publication retries only change outbox state. No migration is required.
 
 ## job_execution_attempts
 

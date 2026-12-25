@@ -1,6 +1,5 @@
 package com.taskforge.worker;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.rabbitmq.client.Channel;
 import com.taskforge.core.JobExecutionRequested;
 import org.slf4j.Logger;
@@ -61,26 +60,21 @@ class ExecutionConsumer implements ChannelAwareMessageListener {
             return;
         }
         var claim = candidate.get();
-        fields(event).addKeyValue("attemptNumber", claim.number())
+        fields(event).addKeyValue("attemptNumber", claim.number()).addKeyValue("maxAttempts", claim.maxAttempts())
                 .addKeyValue("executionStatus", "RUNNING").log("Claim committed");
 
-        var handler = handlers.get(claim.type());
-        JsonNode result = null;
-        String error = null;
-        try {
-            result = handler.execute(claim.payload(), claim.number());
-        } catch (DemoTaskHandler.DemoFailure ex) {
-            error = "DEMO_TASK configured failure";
-        } catch (RuntimeException ex) {
-            error = "Handler failed";
-        }
+        var outcome = ExecutionOutcome.execute(handlers.get(claim.type()), claim);
         if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-        var completion = store.finish(claim, result, error);
-        var entry = fields(event).addKeyValue("attemptNumber", claim.number());
+        var completion = store.finish(claim, outcome);
+        var entry = fields(event).addKeyValue("attemptNumber", claim.number())
+                .addKeyValue("maxAttempts", claim.maxAttempts())
+                .addKeyValue("failureClassification", outcome.classification());
         if (completion.isEmpty()) {
             entry.addKeyValue("executionStatus", "STALE_LEASE").log("Completion fenced");
         } else {
             entry.addKeyValue("executionStatus", completion.get().status())
+                    .addKeyValue("retryDelayMs", completion.get().retryDelayMs())
+                    .addKeyValue("nextRunAt", completion.get().nextRunAt())
                     .addKeyValue("durationMs", completion.get().durationMs()).log("Completion committed");
         }
     }

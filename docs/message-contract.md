@@ -55,12 +55,14 @@ Workers parse raw JSON and require the six v1 fields, canonical UUIDs, positive 
 | --- | --- |
 | Malformed envelope, unsupported contract or unknown/mismatched dispatch | Reject without requeue to route to the DLQ |
 | Verified older dispatch, already claimed or finished job | Acknowledge without starting another attempt |
-| Handler success or terminal failure | Acknowledge after the job and attempt commit |
+| Handler success, retryable failure or terminal failure | Acknowledge after the job state (including any retry deadline) and attempt commit |
 | Stale completion ownership | Discard the fenced result and acknowledge the stale delivery |
 | Database exception or uncertain commit | Wait one second, then negatively acknowledge with requeue |
 | Interrupted handler | Restore interrupt status and negatively acknowledge with requeue |
 
-A requeued delivery verifies the database again. If the claim committed, RUNNING prevents a second execution. A crash between claim and completion, lost ownership or failed completion can therefore leave RUNNING indefinitely. Worker lease recovery and heartbeats are planned for Milestone 6. Handler failures are terminal until Milestone 5. No cancellation is implemented.
+A requeued delivery verifies the database again. A committed RUNNING claim prevents a second execution. A crash between claim and completion, lost ownership or failed completion can therefore leave RUNNING indefinitely. Worker lease recovery and heartbeats are planned for Milestone 6. No cancellation is implemented.
+
+A retryable execution failure with remaining budget leaves the job in RETRY_WAIT until the PostgreSQL deadline. The scheduler then issues a fresh eventId and increments dispatchVersion for the same jobId. Earlier deliveries cannot claim this newer version. In contrast, publication retries preserve all three identifiers.
 
 ## Inspection
 

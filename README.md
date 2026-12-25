@@ -1,9 +1,9 @@
 # TaskForge
 Distributed job scheduling and execution platform built with Java, Spring Boot, PostgreSQL and RabbitMQ.
 
-## Milestone 4
+## Milestone 5
 
-Immediate and scheduled jobs now run on independently scalable workers. Management accepts PENDING jobs, records QUEUED dispatch intent and publishes through the outbox. A worker claims the job as RUNNING, executes one predefined handler and commits SUCCEEDED or FAILED with its attempt history. QUEUED alone does not guarantee broker publication. See the [jobs API](docs/api-contract.md), [database schema](docs/database-schema.md) and [message contract](docs/message-contract.md).
+Immediate and scheduled jobs run on independently scalable workers. Management accepts PENDING jobs, records QUEUED dispatch intent and publishes through the outbox. A worker claims the job as RUNNING, executes a predefined handler and commits SUCCEEDED, RETRY_WAIT or FAILED with its attempt history. QUEUED alone does not guarantee broker publication. See the [jobs API](docs/api-contract.md), [database schema](docs/database-schema.md) and [message contract](docs/message-contract.md).
 
 After starting Compose, try this in PowerShell.
 
@@ -24,10 +24,24 @@ Repeat the GET requests to inspect the final result and attempt. Management owns
 | WORKER_CONCURRENCY | 4 | Fixed consumers per replica, 1–64 |
 | WORKER_PREFETCH | 1 | Unacknowledged deliveries per consumer, 1–100 |
 | WORKER_LEASE_MS | 30000 | Claim duration, minimum 25000 ms for the 20-second demo limit plus headroom |
+| RETRY_INITIAL_DELAY_MS | 1000 | Minimum wait after the first retryable execution failure |
+| RETRY_MAX_DELAY_MS | 60000 | Maximum execution backoff, at least the initial delay |
 
 Each consumer executes synchronously. A higher prefetch buffers deliveries without increasing execution concurrency. Keep the default for fair distribution. Configure these settings in .env for Compose or the process environment. Set WORKER_ENABLED=false to leave deliveries queued. Use a distinct WORKER_ID per JVM if overriding the generated identity.
 
-Failures are terminal. There are no automatic job execution retries, heartbeats, expired worker lease recovery or cancellation. A crash after claiming can leave a job RUNNING. Publication retries remain independent.
+### Execution retries
+
+The worker classifies configured DEMO_TASK failures as retryable. PostgreSQL stores the next eligible time in RETRY_WAIT. The scheduler redispatches the same job with a new version and event ID when due. Backoff doubles from 1 second to a cap of 60 seconds by default. Both delay settings are positive integer milliseconds. Scheduling and broker transit can add time.
+
+Try this after the PowerShell example above. Poll the two GET requests until the job reaches SUCCEEDED. Expect FAILED, FAILED, SUCCEEDED in the history. The budget includes the first execution.
+
+```powershell
+$retry = Invoke-RestMethod -Method Post -Uri $jobs -ContentType 'application/json' -Body '{"type":"DEMO_TASK","payload":{"durationMs":100,"failUntilAttempt":2},"maxAttempts":3}'
+Invoke-RestMethod "$jobs/$($retry.id)"
+Invoke-RestMethod "$jobs/$($retry.id)/attempts"
+```
+
+Outbox publication retries resend a single event without spending job attempts. Worker heartbeats, expired lease recovery and cancellation remain unavailable. A crash or uncertain completion can leave a job RUNNING until recovery is introduced in Milestone 6. Delivery is at least once with no exactly-once execution guarantee.
 
 Delivery is at least once. See [architecture and trade-offs](docs/architecture.md) and the [eight milestones](docs/development-plan.md).
 

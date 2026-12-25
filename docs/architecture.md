@@ -28,8 +28,16 @@ The listener invokes a registered JobType handler synchronously outside the tran
 
 Independent jobs can overlap on one or multiple replicas. Worker integration tests use the canonical V1 migration with disposable PostgreSQL and a test-only RabbitMQ topology. They cover conflicting claims, transactional rollback, stale ownership, invalid messages, terminal results and overlapping execution. Unit tests cover decimal precision, validation findings, interruption and persistence errors.
 
+## Execution retries and idempotency
+
+Submission and worker execution share the core payload contract. The worker classifies configured demo failures as retryable. Invalid persisted input and unexpected handler exceptions produce terminal failures with fixed error text. Data validation findings are successful reports. Database, broker and interruption errors follow the uncertain-delivery path.
+
+After failure on attempt n, the policy computes min(initialDelayMs × 2^(n−1), maxDelayMs) by bounded doubling. If n is below maxAttempts and the failure is retryable, the fenced transaction closes the attempt as FAILED and writes RETRY_WAIT and a PostgreSQL deadline. Otherwise it commits terminal FAILED. A successful retry clears the job error and deadline. Earlier attempts retain their results. The listener ACKs only after commit. A failed write rolls back both changes and the consumer requests requeue after bounded backoff.
+
+The existing scheduler handles due retries. It gives the same jobId a new dispatchVersion and outbox eventId. Only a matching QUEUED version can win the worker's conditional update. Old deliveries cannot claim a newer retry. Duplicates in RUNNING, RETRY_WAIT or terminal states leave attempts unchanged. Re-publication of a single outbox row retains its event ID and version. Workers never publish execution retries.
+
 ## Remaining limitations
 
-Worker leases are fixed. There is no heartbeat or expired-lease recovery yet. After a crash, interruption or failed completion write, RUNNING can persist even after RabbitMQ redelivery because only QUEUED jobs can be claimed. Handler failures are terminal. Cancellation is unavailable. Future recovery must redispatch with a new version.
+Worker leases are fixed. There is no heartbeat or expired-lease recovery yet. After a crash, interruption or failed completion write, RUNNING can persist even after RabbitMQ redelivery because only QUEUED jobs can be claimed. Cancellation is unavailable. Recovery is planned for Milestone 6.
 
-Retries will use durable deadlines and exponential backoff. Cancellation will compete through conditional state transitions. Acknowledgements follow durable decisions. External effects still need idempotency because a crash may occur between an effect and recording completion.
+At-least-once delivery does not guarantee exactly-once execution. External effects still need idempotency because a crash may occur between an effect and recording completion.

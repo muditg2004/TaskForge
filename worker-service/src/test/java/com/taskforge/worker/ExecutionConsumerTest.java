@@ -24,7 +24,7 @@ class ExecutionConsumerTest {
     private final ExecutionConsumer consumer = new ExecutionConsumer(decoder, store, registry, new WorkerIdentity("test"));
     private final JobExecutionRequested event = JobExecutionRequested.create(UUID.randomUUID(), 1, Instant.now());
     private final ExecutionStore.Claim claim = new ExecutionStore.Claim(event, JobType.DEMO_TASK,
-            JsonNodeFactory.instance.objectNode().put("durationMs", 0), 1, UUID.randomUUID());
+            JsonNodeFactory.instance.objectNode().put("durationMs", 0), 1, 3, UUID.randomUUID());
 
     ExecutionConsumerTest() {
         when(decoder.decode(message)).thenReturn(event);
@@ -34,10 +34,10 @@ class ExecutionConsumerTest {
 
     @Test
     void completionFailureIsNotRecordedAsHandlerFailureOrAcknowledged() throws Exception {
-        when(store.finish(eq(claim), any(), isNull())).thenThrow(new DataAccessResourceFailureException("test"));
+        when(store.finish(eq(claim), any())).thenThrow(new DataAccessResourceFailureException("test"));
         consumer.onMessage(message, channel);
-        verify(store).finish(eq(claim), any(), isNull());
-        verify(store, never()).finish(any(), any(), anyString());
+        verify(store).finish(eq(claim), argThat(o -> o.classification() == ExecutionOutcome.Classification.SUCCESS));
+        verify(store, times(1)).finish(any(), any());
         verify(channel).basicNack(0, false, true);
         verifyNoMoreInteractions(channel);
     }
@@ -51,7 +51,7 @@ class ExecutionConsumerTest {
         } finally {
             Thread.interrupted();
         }
-        verify(store, never()).finish(any(), any(), any());
+        verify(store, never()).finish(any(), any());
         verify(channel).basicNack(0, false, true);
         verifyNoMoreInteractions(channel);
     }

@@ -9,7 +9,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 @Configuration(proxyBeanMethods = false)
-@EnableConfigurationProperties(WorkerSettings.class)
+@EnableConfigurationProperties({WorkerSettings.class, RetryPolicy.class})
 class WorkerConfiguration {
     @Bean
     SimpleMessageListenerContainer executionListener(ConnectionFactory connectionFactory,
