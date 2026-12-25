@@ -14,7 +14,20 @@ docker compose exec -T rabbitmq rabbitmqctl list_queues name messages_ready mess
 
 Wait for healthy services before smoke testing. Use the configured database and user if different. The smoke script uses unique keys, leaves seven jobs in place and exits nonzero on failure. The SQL runs read-only and should return no rows. It checks counts, contiguous history, matching active ownership, deadlines, terminal cleanup and dispatch coverage. Races and replay require behavioral tests too.
 
-## Local evidence
+## Final verification at 003e2d3
+
+The Milestone 8 documentation pass repeated Java 21 clean verification and the two-worker Compose build. Management and both workers reported UP. Swagger, OpenAPI and RabbitMQ management responded over loopback. The [demo](demo-guide.md) and smoke script each added seven jobs. All reached the expected terminal states. All 96 pre-existing business rows matched their fingerprints after both runs, and both named volumes remained in place. SQL returned zero violations. RabbitMQ showed eight consumers on the execution queue and zero ready or unacknowledged messages on either queue.
+
+| Coverage | Mechanism | Final result |
+| --- | --- | --- |
+| Unit | Surefire tests of normalization, handlers, backoff, settings, decoding and simulated failures | 17 management and 15 worker passed |
+| Integration | Failsafe with Testcontainers PostgreSQL and RabbitMQ, HTTP requests, SQL fixtures and controlled races | 29 management and 20 worker passed |
+| Simulated faults | Mock channels and injected exceptions exercise completion failure, interruption and lost ownership. Database fixtures exercise inconsistent records and missing publication bookkeeping. | Included in the counts above |
+| End to end | PowerShell through the running public API, followed by read-only SQL and queue inspection | Smoke checks passed independently of Maven |
+
+The physical outage experiments below were run in Milestone 7. Their results are retained separately from this final verification.
+
+## Milestone 7 evidence
 
 Baseline 23047b6 passed 75 tests. The revised suite passed 32 unit and 49 integration tests with zero failures, errors or skips. Inspect each module's target/surefire-reports and target/failsafe-reports after verification.
 
@@ -44,4 +57,14 @@ The script creates a random Compose project using scripts/outages.yml, private v
 | Stop RabbitMQ after scheduling a job | Retain the event without consuming attempts | Job 9d01fbfc-df06-4d74-b613-63412b86541c stayed QUEUED with a PENDING event, BROKER_FAILURE and zero claims. After restart the event was PUBLISHED and the job SUCCEEDED on attempt 1. |
 | Simulate lost publication bookkeeping by expiring that event's claim, requeue its replay via the broker API and inject invalid JSON content | Skip terminal replay, reject only the invalid body | The worker logged a skipped dispatch. Attempt count stayed at one, execution queue drained, exactly one deliberate DLQ entry remained before teardown and SQL found no violations. |
 
-The broker and database stops were physical container outages. The missing confirm record was simulated, not a measured network failure. The management race fixtures use SQL to model worker transitions. Separate worker tests exercise the actual claim and renewal code. A heartbeat cannot detect every handler hang. Physical execution can overlap after lease expiry even though stale database writes are fenced. Delivery remains at least once. These local checks do not establish production availability.
+The container stops were real outages. The missing confirm record was simulated. Management race fixtures use SQL to model worker transitions. Separate worker tests exercise the actual claim and renewal code.
+
+## Engineering limits
+
+- Delivery is at least once. A paused handler may overlap another execution after expiry. Fenced writes protect PostgreSQL, but external side effects need their own idempotency mechanism.
+- A hung handler may keep renewing. There is no general handler timeout or cancellation of RUNNING jobs.
+- The Compose deployment has one PostgreSQL instance and one RabbitMQ broker. Persistent volumes do not provide high availability.
+- The job API has no authentication or authorization. Use the local setup only on trusted systems.
+- Scheduling, publishing and recovery are polled. Intervals, row contention and connection pools affect latency. More workers can increase database pressure.
+- There is no automatic pruning of jobs, idempotency keys, attempts or outbox rows. Dead letters require operator attention.
+- These are local correctness checks. No production-scale benchmark or availability guarantee has been established.

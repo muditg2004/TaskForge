@@ -1,135 +1,129 @@
 # TaskForge
-Distributed job scheduling and execution platform built with Java, Spring Boot, PostgreSQL and RabbitMQ.
 
-## Milestone 7
+[![Verify](https://github.com/muditg2004/TaskForge/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/muditg2004/TaskForge/actions/workflows/verify.yml)
 
-See [reliability testing](docs/reliability-testing.md) for Windows smoke checks, read-only SQL diagnostics and isolated outage experiments.
+TaskForge schedules background jobs and records every execution attempt. A client can submit a job once, retry a timed-out request with the same key, and follow the job through delays, worker failures and retries using a single UUID.
 
-Immediate and scheduled jobs run on independently scalable workers. Management accepts PENDING jobs, records QUEUED dispatch intent and publishes through the outbox. A worker claims the job as RUNNING, executes a predefined handler and commits SUCCEEDED, RETRY_WAIT or FAILED with its attempt history. QUEUED alone does not guarantee broker publication. See the [jobs API](docs/api-contract.md), [database schema](docs/database-schema.md) and [message contract](docs/message-contract.md).
+The engineering problem is keeping a database write and a message delivery consistent when either service can fail. PostgreSQL stores the job and its dispatch intent together. RabbitMQ distributes work to competing consumers. A worker must claim the current dispatch in PostgreSQL before executing a predefined handler.
 
-After starting Compose, try this in PowerShell.
-
-```powershell
-$jobs = 'http://127.0.0.1:8080/api/v1/jobs'
-$job = Invoke-RestMethod -Method Post -Uri $jobs -ContentType 'application/json' -Body '{"type":"DEMO_TASK","payload":{"durationMs":2000}}'
-Invoke-RestMethod "$jobs/$($job.id)"
-Invoke-RestMethod "$jobs/$($job.id)/attempts"
+```mermaid
+flowchart LR
+    C[REST client] -->|HTTP| M
+    subgraph Management service
+        M[Jobs API]
+        S[Scheduler]
+        O[Outbox relay]
+        R[Lease recovery]
+    end
+    M <-->|submit, read, cancel| P[(PostgreSQL)]
+    S -->|queue job and insert event| P
+    P <-->|claim and finalize event| O
+    R -->|abandon expired attempts| P
+    O -->|persistent dispatch| Q[RabbitMQ execution queue]
+    Q --> W1[Worker 1]
+    Q --> W2[Worker 2]
+    W1 <-->|claim, renew, finish| P
+    W2 <-->|claim, renew, finish| P
+    Q -->|rejected messages| D[Dead-letter queue]
 ```
 
-Repeat the GET requests to inspect the final result and attempt. Management owns Flyway and declares the RabbitMQ topology. Both applications validate the schema and expose health and info. Workers have independent identities and internal HTTP ports. Starting workers also processes existing queued messages.
+**Delivery is at least once.** A dispatch version prevents old messages from claiming a new retry. A lease token prevents a former owner from recording a stale result. External effects still need their own idempotency controls.
 
-### Worker settings
+## Run locally
 
-| Variable | Default | Meaning |
-| --- | ---: | --- |
-| WORKER_ENABLED | true | Start the manual-acknowledgement consumer |
-| WORKER_CONCURRENCY | 4 | Fixed consumers per replica, 1–64 |
-| WORKER_PREFETCH | 1 | Unacknowledged deliveries per consumer, 1–100 |
-| WORKER_LEASE_MS | 30000 | Worker ownership window, at least three heartbeat intervals |
-| WORKER_HEARTBEAT_MS | 5000 | Positive delay between renewals for active handlers |
-| RETRY_INITIAL_DELAY_MS | 1000 | Minimum wait after the first retryable execution failure |
-| RETRY_MAX_DELAY_MS | 60000 | Maximum execution backoff, at least the initial delay |
-
-Each consumer executes synchronously. A higher prefetch buffers deliveries without increasing execution concurrency. Keep the default for fair distribution. Configure these settings in .env for Compose or the process environment. Set WORKER_ENABLED=false to leave deliveries queued. Use a distinct WORKER_ID per JVM if overriding the generated identity.
-
-### Execution retries
-
-The worker classifies configured DEMO_TASK failures as retryable. PostgreSQL stores the next eligible time in RETRY_WAIT. The scheduler redispatches the same job with a new version and event ID when due. Backoff doubles from 1 second to a cap of 60 seconds by default. Both delay settings are positive integer milliseconds. Scheduling and broker transit can add time.
-
-Try this after the PowerShell example above. Poll the two GET requests until the job reaches SUCCEEDED. Expect FAILED, FAILED, SUCCEEDED in the history. The budget includes the first execution.
-
-```powershell
-$retry = Invoke-RestMethod -Method Post -Uri $jobs -ContentType 'application/json' -Body '{"type":"DEMO_TASK","payload":{"durationMs":100,"failUntilAttempt":2},"maxAttempts":3}'
-Invoke-RestMethod "$jobs/$($retry.id)"
-Invoke-RestMethod "$jobs/$($retry.id)/attempts"
-```
-
-Outbox publication retries resend a single event without spending job attempts. A worker heartbeat extends only a current, unexpired claim. If renewals stop, management records ABANDONED after expiry and applies the same attempt budget and backoff. Configure both services with the same retry settings.
-
-### Cancel a waiting job
-
-```powershell
-$due = [DateTime]::UtcNow.AddMinutes(5).ToString('o')
-$body = @{type='DEMO_TASK';payload=@{durationMs=100};scheduledAt=$due} | ConvertTo-Json
-$waiting = Invoke-RestMethod -Method Post -Uri $jobs -ContentType 'application/json' -Body $body
-Invoke-RestMethod -Method Post -Uri "$jobs/$($waiting.id)/cancel"
-```
-
-Cancellation is non-preemptive. It accepts PENDING, QUEUED and RETRY_WAIT jobs, and repeating it returns the same CANCELLED job. RUNNING, SUCCEEDED and FAILED return 409. Messages already in RabbitMQ can still arrive and will be acknowledged without execution.
-
-Delivery is at least once. Expiry proves loss of ownership, not that an old handler stopped. A hung handler can keep renewing. Use idempotency at external systems because database fencing cannot guarantee exactly-once execution or external effects.
-
-Delivery is at least once. See [architecture and trade-offs](docs/architecture.md) and the [eight milestones](docs/development-plan.md).
-
-### Management polling settings
-
-Compose reads these overrides from the environment or .env. Direct JVM launches use process variables. Intervals are fixed delays after each poll completes. The scheduler and relay use independent threads.
-
-| Variable | Default | Meaning |
-| --- | ---: | --- |
-| SCHEDULER_ENABLED | true | Dispatch eligible jobs |
-| RECOVERY_ENABLED | true | Recover expired RUNNING claims |
-| RECOVERY_INTERVAL_MS | 1000 | Delay between recovery polls |
-| RECOVERY_BATCH_SIZE | 100 | Maximum candidates per recovery poll, one transaction per job |
-| SCHEDULER_INTERVAL_MS | 1000 | Delay between scheduler polls |
-| SCHEDULER_BATCH_SIZE | 100 | Maximum jobs per transaction |
-| OUTBOX_ENABLED | true | Publish and reclaim outbox events |
-| OUTBOX_INTERVAL_MS | 1000 | Delay between relay polls |
-| OUTBOX_MAX_EVENTS | 10 | Maximum publications per cycle |
-| OUTBOX_CLAIM_MS | 30000 | Ownership duration |
-| OUTBOX_CONFIRM_TIMEOUT_MS | 5000 | Confirmation wait |
-| OUTBOX_INITIAL_RETRY_MS | 1000 | First retry delay |
-| OUTBOX_MAX_RETRY_MS | 60000 | Retry cap |
-
-Numeric values must be positive. The claim must exceed the confirmation timeout. Allow headroom for connecting and database writes. The retry cap must be at least the initial delay. Disable scheduler and relay polling to inspect submissions in PENDING, or disable just the relay to inspect unpublished events.
-
-## Run with Docker
-
-Use Docker with Linux containers and the Compose V2 command interface. From the repository root, optionally copy .env.example to .env before first startup. Defaults are for local development only. Existing volumes retain initialized credentials.
+Use Docker with Linux containers and a recent Compose v2 or newer CLI. Run from the repository root in PowerShell, Bash or zsh. The first build needs network access. No host JDK is needed for Compose.
 
 ```sh
 docker compose config --quiet
 docker compose up -d --build --scale worker-service=2
 docker compose ps
-docker compose logs -f worker-service
 ```
 
-Wait for five healthy containers. Management starts after PostgreSQL and RabbitMQ, then workers start after management health succeeds.
+Wait for all five containers to be healthy. Each worker has its own identity and four consumers by default. Change the scale value to adjust replicas independently. Workers consume existing queued jobs on startup.
 
-- [Management health](http://127.0.0.1:8080/actuator/health) and [info](http://127.0.0.1:8080/actuator/info)
-- [Swagger UI](http://127.0.0.1:8080/swagger-ui/index.html) and [OpenAPI](http://127.0.0.1:8080/v3/api-docs)
-- [RabbitMQ UI](http://127.0.0.1:15672) uses taskforge / local_mq by default. AMQP listens on localhost port 5672 and PostgreSQL on 5432.
-- Check each worker internally with the commands below. Change the path to /actuator/info for info.
+| Local service | Access |
+| --- | --- |
+| Management | [Swagger UI](http://127.0.0.1:8080/swagger-ui/index.html) · [OpenAPI JSON](http://127.0.0.1:8080/v3/api-docs) · [Health](http://127.0.0.1:8080/actuator/health) · [Info](http://127.0.0.1:8080/actuator/info) |
+| RabbitMQ | [Management console](http://127.0.0.1:15672) · AMQP on 5672 |
+| PostgreSQL | Loopback port 5432 |
+| Workers | Internal port 8081 only |
+
+Use the RabbitMQ user and password configured through `RABBITMQ_DEFAULT_USER` and `RABBITMQ_DEFAULT_PASS`. See [.env.example](.env.example) for local defaults. Configure overrides in an untracked `.env` before first startup. Initialized volumes retain their credentials. The job API has no authentication. Keep it local.
 
 ```sh
-docker compose exec --index 1 worker-service wget -qO- http://127.0.0.1:8081/actuator/health
-docker compose exec --index 2 worker-service wget -qO- http://127.0.0.1:8081/actuator/health
-docker compose down
+docker compose exec -T --index 1 worker-service wget -qO- http://127.0.0.1:8081/actuator/health
+docker compose exec -T --index 2 worker-service wget -qO- http://127.0.0.1:8081/actuator/health
 ```
 
-Down preserves both data volumes. Host ports bind only to loopback. There is no authentication on the application endpoints. Keep this setup local.
+## Submit and inspect
 
-## Develop with Java 21
+In **PowerShell**, submit a job configured to fail once. Repeat the reads until the job succeeds. Expect two attempts in order, `FAILED` then `SUCCEEDED`.
 
-Set JAVA_HOME to a JDK 21 installation. Keep Docker running for Testcontainers. Use sh mvnw on Unix or .\mvnw.cmd on Windows. Start from a stopped Compose stack to avoid port conflicts.
+```powershell
+$jobs = 'http://127.0.0.1:8080/api/v1/jobs'
+$body = '{"type":"DEMO_TASK","payload":{"durationMs":100,"failUntilAttempt":1},"maxAttempts":2}'
+$job = Invoke-RestMethod $jobs -Method Post -ContentType 'application/json' -Body $body
+Invoke-RestMethod "$jobs/$($job.id)"
+Invoke-RestMethod "$jobs/$($job.id)/attempts"
+```
+
+Schedule another job five minutes ahead, then cancel it before it starts.
+
+```powershell
+$due = [DateTime]::UtcNow.AddMinutes(5).ToString('o')
+$body = @{type='DEMO_TASK';payload=@{durationMs=100};scheduledAt=$due} | ConvertTo-Json
+$waiting = Invoke-RestMethod $jobs -Method Post -ContentType 'application/json' -Body $body
+Invoke-RestMethod "$jobs/$($waiting.id)/cancel" -Method Post
+```
+
+On **Linux/macOS**, submit a report and replace `JOB_ID` with the returned UUID.
 
 ```sh
-sh mvnw clean verify
-docker compose up -d --wait postgres rabbitmq
-java -Duser.timezone=UTC -jar job-management-service/target/job-management-service-1.0.0.jar
-# In another terminal after management is healthy
-java -Duser.timezone=UTC -jar worker-service/target/worker-service-1.0.0.jar
+jobs=http://127.0.0.1:8080/api/v1/jobs
+curl -i "$jobs" -H 'Content-Type: application/json' -d '{"type":"REPORT_GENERATION","payload":{"records":[{"amount":0.1},{"amount":0.2}]}}'
+curl "$jobs/JOB_ID"
+curl "$jobs/JOB_ID/attempts"
 ```
 
-Surefire runs unit tests when present. Failsafe starts fresh PostgreSQL and RabbitMQ containers per application during verify. Docker failures fail the build. UTC avoids legacy time zone aliases rejected by PostgreSQL.
+| Handler | Behavior |
+| --- | --- |
+| `DEMO_TASK` | Wait for a specified duration and optionally fail through a selected attempt number. |
+| `REPORT_GENERATION` | Compute count, sum, minimum and maximum with exact decimal arithmetic. |
+| `DATA_VALIDATION` | Report blank IDs and negative amounts as findings in a successful result. |
 
-Direct JVM launches read process variables. Export any customized values from .env.example yourself. DB_HOST, DB_PORT, RABBITMQ_HOST and RABBITMQ_PORT default to localhost and the standard ports. Set WORKER_ID per process to override its generated UUID. For multiple local JVM workers, assign distinct SERVER_PORT values. Compose generates worker IDs automatically.
+Send `Idempotency-Key` to replay an equivalent submission safely. Conflicting input returns 409. Execution retries use capped exponential backoff. Only waiting jobs can be cancelled. See the [API reference](docs/api-contract.md) and [5–10 minute demo](docs/demo-guide.md).
 
-## Repository and versions
+## Build and verify
 
-- taskforge-core is a plain JAR containing shared entities, enums and repository interfaces.
-- job-management-service and worker-service build executable JARs and separate images from the repository root.
-- database/migration is the single SQL source. Maven copies V1 into management at db/migration and into worker test resources only. Rebuild after adding migrations.
-- docs contains the design and roadmap. scripts is reserved for development tooling. .github/workflows runs verification on pushes and pull requests.
+Set `JAVA_HOME` to JDK 21 and keep Docker running for Testcontainers. The Maven wrapper runs unit and integration tests. The image build skips tests, so run verification separately.
 
-Maven Wrapper 3.3.4 selects Maven 3.9.16. Spring Boot 3.5.13 manages Spring Data 2025.0.10, Actuator, AMQP, PostgreSQL JDBC 42.7.10, Flyway 11.7.2, JUnit Jupiter 5.12.2 and Surefire/Failsafe 3.5.5. Springdoc is 2.8.16 and Testcontainers is 1.21.4. Containers use Temurin 21.0.10+7 Alpine, PostgreSQL 17.8 and RabbitMQ 4.1.8 management.
+```powershell
+.\mvnw.cmd -B -ntp clean verify
+# Windows PowerShell only, with the Compose stack running
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-test.ps1
+```
+
+```sh
+# Linux/macOS
+sh mvnw -B -ntp clean verify
+docker compose exec -T postgres psql -U taskforge -d taskforge -v ON_ERROR_STOP=1 < scripts/check-invariants.sql
+```
+
+Local verification passed 81 automated tests. Seven smoke jobs reached their expected terminal states. Separate isolated PostgreSQL and RabbitMQ outages demonstrated lease recovery and eventual publication. See [evidence and reproduction steps](docs/reliability-testing.md). Use `docker compose stop` to stop the development stack while retaining its data.
+
+## Repository
+
+| Path | Responsibility |
+| --- | --- |
+| [taskforge-core](taskforge-core) | Shared Java 21 library with JPA entities, repositories, payload validation, dispatch contract and backoff |
+| [job-management-service](job-management-service) | Spring Boot 3.5.13 REST API, Flyway, scheduling, outbox publishing and recovery |
+| [worker-service](worker-service) | Spring AMQP consumers, execution handlers, heartbeats and fenced writes |
+| [database/migration](database/migration) | PostgreSQL 17.8 [schema and indexes](docs/database-schema.md) |
+| [scripts](scripts) | PowerShell smoke and outage checks and read-only SQL |
+| [.github/workflows](.github/workflows) | Java 21 Maven verification and Compose validation |
+
+Read the [architecture and settings](docs/architecture.md), [RabbitMQ 4.1.8 contract](docs/message-contract.md), [interview guide](docs/interview-guide.md) and [milestone record](docs/development-plan.md).
+
+## Boundaries and future work
+
+PostgreSQL and RabbitMQ each run as a single instance. Polling adds latency, a hung handler can keep renewing, and history grows without automatic cleanup. Before wider deployment, evaluate access controls, retention, high availability and load tests. No production throughput or availability claim is made.

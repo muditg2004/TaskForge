@@ -26,6 +26,17 @@ The execution queue sets x-dead-letter-exchange to taskforge.jobs.dlx and x-dead
 
 The shared JobExecutionRequested record carries the outbox UUID, authoritative job UUID, incremented dispatch version and PostgreSQL transaction timestamp in UTC. Job input stays in PostgreSQL. The publisher sends the stored JSONB text as UTF-8 application/json with delivery mode 2 and message ID equal to eventId. JSON key order is insignificant. Every retry reads the same stored body. The unique per-attempt claim UUID correlates confirms separately from the stable message ID.
 
+| Field | Consumer rule |
+| --- | --- |
+| schemaVersion | Integer 1 |
+| eventType | Exact string `JOB_EXECUTION_REQUESTED` |
+| eventId | Canonical UUID of the outbox row, identical to the AMQP message ID |
+| jobId | Canonical UUID of the durable job |
+| dispatchVersion | Positive integer fitting a signed long, incremented on each new dispatch |
+| occurredAt | UTC instant ending in Z from the scheduler transaction |
+
+Duplicate fields, extra fields and trailing tokens fail decoding. The body must match the persisted event. Rejection uses `basicReject(tag, false)`. Ordinary handler failures are recorded in PostgreSQL and do not go to the DLQ.
+
 ## Scheduler transaction
 
 The scheduler locks a bounded set of PENDING or RETRY_WAIT rows with remaining attempts and a non-null next_run_at at or before PostgreSQL now(). It orders by next_run_at then id and skips locked rows using FOR UPDATE SKIP LOCKED. Concurrent polls can pass a locked job. Later polls revisit eligible rows.
