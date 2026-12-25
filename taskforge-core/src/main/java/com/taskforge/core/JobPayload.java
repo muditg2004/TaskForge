@@ -60,8 +60,10 @@ public final class JobPayload {
                     }
                     requireFields(record, fields);
                     var amount = number.decimalValue().stripTrailingZeros();
-                    if (amount.scale() > 16383 || (long) amount.precision() - amount.scale() > 131072) {
-                        throw new Invalid("Amount exceeds the PostgreSQL numeric range.");
+                    // JSONB expands exponents. Even a mixed-scale sum of 1000 amounts
+                    // needs at most 493 integer and 490 fractional digits (Jackson limit 1000).
+                    if (amount.scale() > 490 || (long) amount.precision() - amount.scale() > 490) {
+                        throw new Invalid("Amount exceeds 490 integer or 490 fractional digits.");
                     }
                     record.put("amount", amount);
                 }

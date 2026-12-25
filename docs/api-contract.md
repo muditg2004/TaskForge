@@ -24,6 +24,8 @@ The required payload is a JSON object with at most 65,536 bytes in compact canon
 
 Each request without a key creates a new job. An optional Idempotency-Key must be nonblank and at most 128 characters. Keys are global, case-sensitive and retained with the job. Equivalent retries return 200 and the same job. Different input with that key returns 409.
 
+After removing trailing fractional zeros, amounts may have at most 490 integer digits and 490 fractional places. Exponents count by expanded value. For example, 1e489 and 1e-490 fit, while 1e490, 1e-491 and 1e1001 return HTTP 400. PostgreSQL JSONB expands exponents. Even a sum of 1000 mixed-scale values fits within 493 integer digits and 490 fractional places, below Jackson's 1000-digit parsing limit. No rounding or historical rewrite is applied.
+
 The fingerprint includes type, payload, scheduledAt and maxAttempts. Object key order, equivalent numeric amounts, offset representations of the same instant and explicit versus omitted defaults do not affect it. Array order matters. Immediate scheduling hashes a null, never the server clock. This covers submission only. Future message delivery is at least once.
 
 ## Query

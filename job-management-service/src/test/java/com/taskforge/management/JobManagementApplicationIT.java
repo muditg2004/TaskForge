@@ -96,6 +96,64 @@ class JobManagementApplicationIT {
     }
 
     @Test
+    void concurrentConflictingRequestsHaveOneWinner() throws Exception {
+        var key = UUID.randomUUID().toString();
+        var barrier = new CyclicBarrier(2);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var one = pool.submit(() -> {
+                barrier.await(10, TimeUnit.SECONDS);
+                return post(DEMO, key).getStatusCode().value();
+            });
+            var two = pool.submit(() -> {
+                barrier.await(10, TimeUnit.SECONDS);
+                return post(DEMO.replace("2", "3"), key).getStatusCode().value();
+            });
+            assertThat(java.util.List.of(one.get(30, TimeUnit.SECONDS), two.get(30, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(201, 409);
+        }
+        assertThat(database.queryForObject("SELECT count(*) FROM jobs WHERE idempotency_key=?", Long.class, key))
+                .isEqualTo(1L);
+    }
+
+    @Test
+    void expandedAmountsMustRoundTrip() {
+        String expanded = database.queryForObject("SELECT '1e1001'::jsonb::text", String.class);
+        assertThat(expanded).hasSize(1002);
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                () -> new com.fasterxml.jackson.databind.ObjectMapper().readTree(expanded))
+                .isInstanceOf(com.fasterxml.jackson.core.exc.StreamConstraintsException.class);
+        String template = """
+                {"type":"REPORT_GENERATION","payload":{"records":[{"amount":%s}]}}
+                """;
+        for (String value : new String[]{"1e1001", "-1e-1001", "1e490", "1e-491", "null", "true"}) {
+            assertThat(post(template.formatted(value), null).getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        }
+        String exact = "9".repeat(490) + "." + "1".repeat(490);
+        var response = post(template.formatted(exact), null);
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        assertThat(client.getForObject(response.getHeaders().getLocation().getPath(), String.class)).contains(exact);
+    }
+
+    @Test
+    void recordAndCanonicalByteLimitsAreInclusive() {
+        String record = "{\"amount\":1}";
+        String template = """
+                {"type":"REPORT_GENERATION","payload":{"records":[%s]}}
+                """;
+        for (int n : new int[]{1000, 1001}) {
+            String records = (record + ",").repeat(n - 1) + record;
+            assertThat(post(template.formatted(records), null).getStatusCode())
+                    .isEqualTo(n == 1000 ? HttpStatus.CREATED : HttpStatus.BAD_REQUEST);
+        }
+        String payload = "{\"records\":[{\"amount\":1,\"id\":\"\"}]}";
+        for (int bytes : new int[]{65536, 65537}) {
+            String value = payload.replace("\"\"", "\"" + "a".repeat(bytes - payload.length()) + "\"");
+            assertThat(post("{\"type\":\"DATA_VALIDATION\",\"payload\":" + value + "}", null).getStatusCode())
+                    .isEqualTo(bytes == 65536 ? HttpStatus.CREATED : HttpStatus.BAD_REQUEST);
+        }
+    }
+
+    @Test
     void concurrentRequestsShareOneRow() throws Exception {
         String key = UUID.randomUUID().toString();
         var barrier = new CyclicBarrier(8);

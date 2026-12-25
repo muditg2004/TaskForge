@@ -1,0 +1,19 @@
+# Override only for the randomly named project in test-outages.ps1.
+services:
+  postgres:
+    ports: !reset []
+  rabbitmq:
+    ports: !override ["127.0.0.1::15672"]
+  job-management-service:
+    image: taskforge-job-management-service:latest
+    ports: !override ["127.0.0.1::8080"]
+    environment:
+      SPRING_DATASOURCE_HIKARI_CONNECTIONTIMEOUT: "2000"
+      OUTBOX_MAX_RETRY_MS: "4000"
+      RECOVERY_BATCH_SIZE: "1"
+  worker-service:
+    image: taskforge-worker-service:latest
+    environment:
+      SPRING_DATASOURCE_HIKARI_CONNECTIONTIMEOUT: "2000"
+      WORKER_LEASE_MS: "6000"
+      WORKER_HEARTBEAT_MS: "1000"

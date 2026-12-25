@@ -290,6 +290,18 @@ class WorkerApplicationIT {
     }
 
     @Test
+    void previousCompletionCannotCloseNewClaim() throws Exception {
+        var first = retryFixture(1, 2);
+        var old = store.claim(first).orElseThrow();
+        assertThat(store.finish(old, ExecutionOutcome.demoFailure())).isPresent();
+        var current = store.claim(redispatch(first)).orElseThrow();
+        assertThat(store.finish(old, ExecutionOutcome.demoFailure())).isEmpty();
+        assertThat(store.renew(current)).isPresent();
+        assertThat(sql.queryForList("SELECT status FROM job_execution_attempts WHERE job_id=? ORDER BY attempt_number",
+                String.class, first.jobId())).containsExactly("FAILED", "RUNNING");
+    }
+
+    @Test
     void competingRetryClaimsCreateOnlyOneNewAttempt() throws Exception {
         var first = retryFixture(1, 3);
         rabbit.send(QUEUE, message(first));

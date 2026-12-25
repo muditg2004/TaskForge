@@ -103,10 +103,10 @@ class DispatchIT {
     void concurrentRecoverySkipsLockedJobAndHonorsBudget() {
         var id = running(1, 1, -1);
         transaction.executeWithoutResult(tx -> {
-            assertThat(recovery.recover()).hasSize(1);
+            jdbc.queryForObject("SELECT id FROM jobs WHERE id=? FOR UPDATE", UUID.class, id);
             assertThat(CompletableFuture.supplyAsync(recovery::recover).orTimeout(5, TimeUnit.SECONDS).join()).isEmpty();
         });
-        assertThat(recovery.recover()).isEmpty();
+        assertThat(recovery.recover()).hasSize(1);
         assertThat(status(id)).isEqualTo("FAILED");
         assertThat(jdbc.queryForObject("""
                 SELECT j.next_run_at IS NULL AND j.completed_at=a.finished_at AND a.status='ABANDONED'
@@ -116,10 +116,41 @@ class DispatchIT {
     }
 
     @Test
+    void missingAttemptCannotStarveLaterClaimsWithOneSlot() {
+        var first = running(1, 2, -10);
+        jdbc.update("DELETE FROM job_execution_attempts WHERE job_id=?", first);
+        var second = running(1, 2, -5);
+        var third = running(1, 1, -1);
+        var single = new LeaseRecovery(jdbc, transaction.getTransactionManager(), 1, 1000, 60000);
+        assertThat(single.recover()).isEmpty();
+        assertThat(single.recover()).extracting(r -> r.claim().jobId()).containsExactly(second);
+        assertThat(single.recover()).extracting(r -> r.claim().jobId()).containsExactly(third);
+        assertThat(status(first)).isEqualTo("RUNNING");
+        assertThat(jdbc.queryForList("SELECT id FROM job_execution_attempts WHERE job_id=?", first)).isEmpty();
+        assertThat(status(second)).isEqualTo("RETRY_WAIT");
+        assertThat(status(third)).isEqualTo("FAILED");
+    }
+
+    @Test
+    void renewalHoldingLockPreventsRecoveryOfPreviouslyVisibleExpiry() {
+        var id = running(1, 2, 1);
+        transaction.executeWithoutResult(tx -> {
+            // A valid renewal is uncommitted while the old lease expires.
+            jdbc.update("UPDATE jobs SET lease_expires_at=now()+interval '1 minute' WHERE id=?", id);
+            jdbc.execute("SELECT pg_sleep(1.1)");
+            assertThat(CompletableFuture.supplyAsync(recovery::recover).orTimeout(5, TimeUnit.SECONDS).join()).isEmpty();
+        });
+        assertThat(recovery.recover()).isEmpty();
+        assertThat(status(id)).isEqualTo("RUNNING");
+    }
+
+    @Test
     void incompatibleAttemptRollsBackRecovery() {
         var id = running(1, 2, -1);
         jdbc.update("UPDATE job_execution_attempts SET lease_token=gen_random_uuid() WHERE job_id=?", id);
-        assertThatThrownBy(recovery::recover).isInstanceOf(IllegalStateException.class);
+        var healthy = running(1, 2, 0);
+        assertThat(recovery.recover()).extracting(r -> r.claim().jobId()).containsExactly(healthy);
+        assertThat(status(healthy)).isEqualTo("RETRY_WAIT");
         assertThat(status(id)).isEqualTo("RUNNING");
         assertThat(jdbc.queryForObject("SELECT lease_token IS NOT NULL FROM jobs WHERE id=?", Boolean.class, id)).isTrue();
         assertThat(jdbc.queryForObject("SELECT status FROM job_execution_attempts WHERE job_id=?", String.class, id))

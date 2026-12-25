@@ -29,7 +29,7 @@ class RecoveryPolling {
                                 : "Expired lease recovered, retry scheduled");
             }
         } catch (RuntimeException ex) {
-            log.atError().addKeyValue("failure", ex.getClass().getSimpleName()).log("Lease recovery rolled back");
+            log.atError().addKeyValue("failure", ex.getClass().getSimpleName()).log("Lease recovery scan failed");
         }
     }
 }

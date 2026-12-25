@@ -1,7 +1,9 @@
 # TaskForge
 Distributed job scheduling and execution platform built with Java, Spring Boot, PostgreSQL and RabbitMQ.
 
-## Milestone 6
+## Milestone 7
+
+See [reliability testing](docs/reliability-testing.md) for Windows smoke checks, read-only SQL diagnostics and isolated outage experiments.
 
 Immediate and scheduled jobs run on independently scalable workers. Management accepts PENDING jobs, records QUEUED dispatch intent and publishes through the outbox. A worker claims the job as RUNNING, executes a predefined handler and commits SUCCEEDED, RETRY_WAIT or FAILED with its attempt history. QUEUED alone does not guarantee broker publication. See the [jobs API](docs/api-contract.md), [database schema](docs/database-schema.md) and [message contract](docs/message-contract.md).
 
@@ -68,7 +70,7 @@ Compose reads these overrides from the environment or .env. Direct JVM launches 
 | SCHEDULER_ENABLED | true | Dispatch eligible jobs |
 | RECOVERY_ENABLED | true | Recover expired RUNNING claims |
 | RECOVERY_INTERVAL_MS | 1000 | Delay between recovery polls |
-| RECOVERY_BATCH_SIZE | 100 | Maximum expired jobs per transaction |
+| RECOVERY_BATCH_SIZE | 100 | Maximum candidates per recovery poll, one transaction per job |
 | SCHEDULER_INTERVAL_MS | 1000 | Delay between scheduler polls |
 | SCHEDULER_BATCH_SIZE | 100 | Maximum jobs per transaction |
 | OUTBOX_ENABLED | true | Publish and reclaim outbox events |
