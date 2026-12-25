@@ -13,12 +13,20 @@ attempt_count starts at zero and cannot exceed max_attempts (default 3, range 1â
 | PENDING | Accepted and waiting for dispatch. |
 | QUEUED | Durable dispatch intent committed. Broker publication can still be pending. |
 | RUNNING | Claimed by a worker. |
-| RETRY_WAIT | Failed attempt committed. The same job awaits next_run_at with remaining budget. |
+| RETRY_WAIT | Failed or abandoned attempt committed. The same job awaits next_run_at with remaining budget. |
 | SUCCEEDED | Completed successfully. |
 | FAILED | Terminal failure. |
-| CANCELLED | Cancelled before completion. |
+| CANCELLED | Terminal cancellation of waiting work. Previous attempts and dispatch events remain intact. |
 
 Indexes cover (status, next_run_at), (status, lease_expires_at) and (created_at, id). PostgreSQL can scan the last index backward for newest-first pagination.
+
+### Worker leases and cancellation
+
+The V1 jobs_lease_idx on (status, lease_expires_at) supports scanning expired RUNNING claims. A renewal locks the job and checks PostgreSQL time, worker identity, lease token, dispatch version and attempt number. Only a live matching claim can extend expiry. Worker lease tokens are separate from publisher claim tokens.
+
+Management locks expired jobs using SKIP LOCKED, revalidates each expiry, clears lease fields and closes the matching RUNNING attempt as ABANDONED. The attempt keeps its original token and worker ID. Duration runs through the database recovery timestamp. The retry or terminal decision uses the current attempt count. Neither attempt_count nor dispatch_version changes during recovery. Missing or mismatched attempt rows roll back the transaction.
+
+Cancellation locks the job, accepts only waiting states and clears scheduling, error, result and ownership fields. CANCELLED is terminal and repeated cancellation does not rewrite the row. No V1 change was required.
 
 ### Execution retry transaction
 

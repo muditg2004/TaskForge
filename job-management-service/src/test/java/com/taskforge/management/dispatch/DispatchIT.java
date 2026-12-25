@@ -31,7 +31,8 @@ import static com.taskforge.management.dispatch.DispatchConfiguration.*;
 import static org.assertj.core.api.Assertions.*;
 
 @Testcontainers
-@SpringBootTest(properties = {"taskforge.scheduler.enabled=false", "taskforge.outbox.enabled=false",
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = {"taskforge.recovery.enabled=false", "taskforge.scheduler.enabled=false", "taskforge.outbox.enabled=false",
         "taskforge.scheduler.batch-size=2", "taskforge.outbox.max-events=1"})
 class DispatchIT {
     @Container
@@ -60,6 +61,144 @@ class DispatchIT {
     @Autowired RabbitTemplate rabbit;
     @Autowired CachingConnectionFactory connections;
     @Autowired ObjectMapper mapper;
+
+    @Autowired LeaseRecovery recovery;
+    @Autowired org.springframework.boot.test.web.client.TestRestTemplate http;
+
+    private UUID running(int number, int budget, int remainingSeconds) {
+        UUID id = job(0);
+        jdbc.update("""
+                UPDATE jobs SET status='RUNNING', attempt_count=?, dispatch_version=?, max_attempts=?,
+                    lease_owner='fixture', lease_token=gen_random_uuid(), next_run_at=NULL,
+                    lease_expires_at=now()+? * interval '1 second' WHERE id=?
+                """, number, number, budget, remainingSeconds, id);
+        jdbc.update("""
+                INSERT INTO job_execution_attempts(id,job_id,attempt_number,worker_id,lease_token,status,started_at)
+                SELECT gen_random_uuid(),id,attempt_count,lease_owner,lease_token,'RUNNING',now()-interval '1 minute'
+                FROM jobs WHERE id=?
+                """, id);
+        return id;
+    }
+
+    @Test
+    void recoversOnlyExpiredClaimsWithSharedBackoffAndRedispatches() {
+        var id = running(2, 3, -1);
+        var live = running(1, 3, 60);
+        assertThat(recovery.recover()).hasSize(1);
+        assertThat(status(live)).isEqualTo("RUNNING");
+        assertThat(status(id)).isEqualTo("RETRY_WAIT");
+        assertThat(jdbc.queryForObject("""
+                SELECT j.attempt_count=2 AND j.dispatch_version=2 AND j.completed_at IS NULL
+                   AND j.lease_owner IS NULL AND j.lease_token IS NULL AND j.lease_expires_at IS NULL
+                   AND j.next_run_at=a.finished_at+interval '2 seconds' AND a.duration_ms>=0
+                   AND a.status='ABANDONED' AND a.error_message='Worker lease expired'
+                FROM jobs j JOIN job_execution_attempts a ON a.job_id=j.id WHERE j.id=?
+                """, Boolean.class, id)).isTrue();
+        jdbc.update("UPDATE jobs SET next_run_at=now() WHERE id=?", id);
+        assertThat(dispatcher.dispatch()).extracting(JobExecutionRequested::dispatchVersion).containsExactly(3L);
+        assertThat(event()).containsEntry("job_id", id);
+    }
+
+    @Test
+    void concurrentRecoverySkipsLockedJobAndHonorsBudget() {
+        var id = running(1, 1, -1);
+        transaction.executeWithoutResult(tx -> {
+            assertThat(recovery.recover()).hasSize(1);
+            assertThat(CompletableFuture.supplyAsync(recovery::recover).orTimeout(5, TimeUnit.SECONDS).join()).isEmpty();
+        });
+        assertThat(recovery.recover()).isEmpty();
+        assertThat(status(id)).isEqualTo("FAILED");
+        assertThat(jdbc.queryForObject("""
+                SELECT j.next_run_at IS NULL AND j.completed_at=a.finished_at AND a.status='ABANDONED'
+                    AND j.last_error='Worker lease expired' AND j.lease_token IS NULL
+                FROM jobs j JOIN job_execution_attempts a ON j.id=a.job_id WHERE j.id=?
+                """, Boolean.class, id)).isTrue();
+    }
+
+    @Test
+    void incompatibleAttemptRollsBackRecovery() {
+        var id = running(1, 2, -1);
+        jdbc.update("UPDATE job_execution_attempts SET lease_token=gen_random_uuid() WHERE job_id=?", id);
+        assertThatThrownBy(recovery::recover).isInstanceOf(IllegalStateException.class);
+        assertThat(status(id)).isEqualTo("RUNNING");
+        assertThat(jdbc.queryForObject("SELECT lease_token IS NOT NULL FROM jobs WHERE id=?", Boolean.class, id)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT status FROM job_execution_attempts WHERE job_id=?", String.class, id))
+                .isEqualTo("RUNNING");
+    }
+
+    private org.springframework.http.ResponseEntity<com.fasterxml.jackson.databind.JsonNode> cancel(UUID id) {
+        return http.postForEntity("/api/v1/jobs/" + id + "/cancel", null, com.fasterxml.jackson.databind.JsonNode.class);
+    }
+
+    @Test
+    void cancellationIsIdempotentAndPreservesOutboxAndHistory() {
+        var future = job(3600);
+        var cancelled = cancel(future);
+        assertThat(cancelled.getStatusCode().value()).isEqualTo(200);
+        assertThat(cancelled.getBody().get("status").asText()).isEqualTo("CANCELLED");
+        assertThat(cancel(future).getBody()).isEqualTo(cancelled.getBody());
+        var queued = dispatchOne();
+        assertThat(cancel(queued.jobId()).getStatusCode().value()).isEqualTo(200);
+        assertThat(event()).containsEntry("id", queued.eventId());
+        var retry = running(1, 3, -1);
+        recovery.recover();
+        assertThat(cancel(retry).getStatusCode().value()).isEqualTo(200);
+        assertThat(jdbc.queryForObject("""
+                SELECT status='CANCELLED' AND last_error IS NULL AND next_run_at IS NULL
+                       AND completed_at IS NOT NULL AND attempt_count=1 FROM jobs WHERE id=?
+                """, Boolean.class, retry)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT status FROM job_execution_attempts WHERE job_id=?", String.class, retry))
+                .isEqualTo("ABANDONED");
+        assertThat(dispatcher.dispatch()).isEmpty();
+    }
+
+    @Test
+    void rejectsMissingRunningAndTerminalJobsWithoutChanges() {
+        assertThat(cancel(UUID.randomUUID()).getStatusCode().value()).isEqualTo(404);
+        var id = running(1, 2, 60);
+        var before = jdbc.queryForMap("SELECT * FROM jobs WHERE id=?", id);
+        var response = cancel(id);
+        assertThat(response.getStatusCode().value()).isEqualTo(409);
+        assertThat(response.getBody().get("code").asText()).isEqualTo("CANCELLATION_CONFLICT");
+        assertThat(jdbc.queryForMap("SELECT * FROM jobs WHERE id=?", id)).isEqualTo(before);
+        for (var state : java.util.List.of("SUCCEEDED","FAILED")) {
+            var done = job(0);
+            jdbc.update("UPDATE jobs SET status=?,completed_at=now() WHERE id=?", state, done);
+            assertThat(cancel(done).getStatusCode().value()).isEqualTo(409);
+            assertThat(status(done)).isEqualTo(state);
+        }
+    }
+
+    @Test
+    void concurrentCancellationsSerializeWithSchedulerAndClaim() throws Exception {
+        var id = job(0);
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(3)) {
+            var gate = new java.util.concurrent.CyclicBarrier(3);
+            var schedule = pool.submit(() -> { gate.await(5, TimeUnit.SECONDS); return dispatcher.dispatch(); });
+            var one = pool.submit(() -> { gate.await(5, TimeUnit.SECONDS); return cancel(id); });
+            var two = pool.submit(() -> { gate.await(5, TimeUnit.SECONDS); return cancel(id); });
+            schedule.get(10, TimeUnit.SECONDS);
+            assertThat(one.get(10, TimeUnit.SECONDS).getStatusCode().value()).isEqualTo(200);
+            assertThat(two.get(10, TimeUnit.SECONDS).getStatusCode().value()).isEqualTo(200);
+            assertThat(status(id)).isEqualTo("CANCELLED");
+
+            var queued = dispatchOne().jobId();
+            var race = new java.util.concurrent.CyclicBarrier(2);
+            var claim = pool.submit(() -> {
+                race.await(5, TimeUnit.SECONDS);
+                return jdbc.update("""
+                        UPDATE jobs SET status='RUNNING',attempt_count=attempt_count+1,lease_owner='racer',
+                            lease_token=gen_random_uuid(),lease_expires_at=now()+interval '30 seconds'
+                        WHERE id=? AND status='QUEUED' AND dispatch_version=1 AND attempt_count<max_attempts
+                        """, queued);
+            });
+            race.await(5, TimeUnit.SECONDS);
+            var code = cancel(queued).getStatusCode().value();
+            boolean won = claim.get(10, TimeUnit.SECONDS) == 1;
+            assertThat(code).isEqualTo(won ? 409 : 200);
+            assertThat(status(queued)).isEqualTo(won ? "RUNNING" : "CANCELLED");
+        }
+    }
 
     @BeforeEach
     void resetDisposableFixtures() throws Exception {

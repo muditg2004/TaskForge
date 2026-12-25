@@ -16,7 +16,7 @@ Shared storage makes conditional updates and transaction boundaries straightforw
 
 ## Scheduling and publication
 
-PostgreSQL holds the authoritative state machine. Two Spring scheduling threads independently invoke the dispatcher and relay. A short transaction locks eligible jobs with SKIP LOCKED, marks them QUEUED and inserts immutable events. QUEUED means durable intent. A separate relay claims one event per transaction, releases the connection, waits for RabbitMQ confirmation and checks for returns. A new transaction finalizes the event or schedules a publication retry.
+PostgreSQL holds the authoritative state machine. Three Spring scheduling threads independently invoke the dispatcher, relay and worker lease recovery. A short transaction locks eligible jobs with SKIP LOCKED, marks them QUEUED and inserts immutable events. QUEUED means durable intent. A separate relay claims one event per transaction, releases the connection, waits for RabbitMQ confirmation and checks for returns. A new transaction finalizes the event or schedules a publication retry.
 
 PostgreSQL time drives eligibility and ownership expiry. A fresh UUID fences each publication attempt. If the database is unavailable after sending, the relay leaves the claim recoverable by expiry. Multiple instances can make progress concurrently without a distributed lock. A stale publisher can still send to RabbitMQ, so delivery is at least once. See the [message contract and crash windows](message-contract.md).
 
@@ -36,8 +36,20 @@ After failure on attempt n, the policy computes min(initialDelayMs × 2^(n−1),
 
 The existing scheduler handles due retries. It gives the same jobId a new dispatchVersion and outbox eventId. Only a matching QUEUED version can win the worker's conditional update. Old deliveries cannot claim a newer retry. Duplicates in RUNNING, RETRY_WAIT or terminal states leave attempts unchanged. Re-publication of a single outbox row retains its event ID and version. Workers never publish execution retries.
 
-## Remaining limitations
+## Worker ownership and recovery
 
-Worker leases are fixed. There is no heartbeat or expired-lease recovery yet. After a crash, interruption or failed completion write, RUNNING can persist even after RabbitMQ redelivery because only QUEUED jobs can be claimed. Cancellation is unavailable. Recovery is planned for Milestone 6.
+A committed claim starts one periodic task in a dedicated pool capped at four threads per worker. Renewal and completion each acquire the job row lock in a separate SQL statement before comparing lease_expires_at with PostgreSQL clock_timestamp(). This prevents lock waits from carrying an earlier expiry decision past the deadline. Both paths require RUNNING, matching dispatch version, attempt number, worker ID and UUID lease token.
+
+The worker synchronizes task cleanup with any in-flight renewal. It never interrupts a reused consumer thread to signal lease loss. A rejected renewal stops the task and discards the result. A transient database error gives no ownership guarantee. Subsequent renewal and completion still require an unexpired lease. Handler exit closes the task before persistence, including exceptions and interruption. Database failures during completion leave recovery to PostgreSQL and the delivery is requeued.
+
+Management locks a bounded batch of expired RUNNING jobs in expiry order with FOR UPDATE SKIP LOCKED. It rechecks expiry and ownership under the lock, updates the job and then closes its matching RUNNING attempt as ABANDONED. Any row-count mismatch rolls back the batch. Investigate repeated recovery errors because an inconsistent record can block other members of that batch. A remaining budget leads to RETRY_WAIT using the shared capped delay. Exhaustion leads to FAILED. Recovery creates neither a claim nor a dispatch. The normal scheduler later increments the version and inserts a fresh outbox event.
+
+Before claim commit a crash leaves a delivery eligible for redelivery. After claim commit a duplicate cannot claim RUNNING, so recovery relies on the lease even if that duplicate is acknowledged. After completion commit a redelivery observes the durable outcome and is acknowledged without another attempt.
+
+## Cancellation and limitations
+
+The cancellation endpoint locks the job before checking its state. Scheduling, retry dispatch, claiming and concurrent cancellation serialize on that row. A committed claim prevents cancellation. A committed cancellation prevents future claims. History and outbox records are retained. Cancellation never interrupts running work.
+
+A lease is a time-limited right to write. A paused worker may resume after losing it, and a hung handler can still have a healthy heartbeat. A prolonged network partition or scheduling pause can cause overlapping physical work. The database rejects stale results but cannot revoke an external action.
 
 At-least-once delivery does not guarantee exactly-once execution. External effects still need idempotency because a crash may occur between an effect and recording completion.

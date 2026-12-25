@@ -32,6 +32,15 @@ class JobController {
         return ResponseEntity.created(URI.create("/api/v1/jobs/" + outcome.job().id())).body(outcome.job());
     }
 
+    @PostMapping("/{id}/cancel")
+    @Operation(summary = "Cancel a waiting job", description = "Idempotent for CANCELLED. Running jobs are never interrupted.")
+    @ApiResponse(responseCode = "200", description = "Cancelled job", useReturnTypeSchema = true)
+    @ApiResponse(responseCode = "404", description = "Job not found")
+    @ApiResponse(responseCode = "409", description = "Already running or completed")
+    JobResponse cancel(@PathVariable UUID id) {
+        return service.cancel(id);
+    }
+
     @GetMapping("/{id}")
     @Operation(summary = "Retrieve a job by UUID")
     @ApiResponse(responseCode = "404", description = "Job not found")

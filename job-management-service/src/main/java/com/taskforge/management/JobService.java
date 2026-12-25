@@ -22,6 +22,8 @@ class JobService {
     record Outcome(JobResponse job, boolean created) {}
     static class MissingJob extends RuntimeException {}
     static class KeyConflict extends RuntimeException {}
+    static class CancellationConflict extends RuntimeException {}
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(JobService.class);
 
     private final JobRepository jobs;
     private final JobExecutionAttemptRepository attempts;
@@ -55,6 +57,35 @@ class JobService {
         Job existing = jobs.findByIdempotencyKey(key).orElseThrow();
         if (!existing.getRequestHash().equals(request.hash())) throw new KeyConflict();
         return new Outcome(JobResponse.from(existing), false);
+    }
+
+    @Transactional
+    public JobResponse cancel(UUID id) {
+        var rows = jdbc.queryForList("""
+                SELECT status, lease_owner, lease_expires_at, attempt_count, dispatch_version, next_run_at
+                FROM jobs WHERE id=? FOR UPDATE
+                """, id);
+        if (rows.isEmpty()) throw new MissingJob();
+        var row = rows.getFirst();
+        var status = JobStatus.valueOf((String) row.get("status"));
+        if (status == JobStatus.CANCELLED) return get(id);
+        var entry = log.atInfo().addKeyValue("jobId", id).addKeyValue("previousStatus", status)
+                .addKeyValue("workerId", row.get("lease_owner")).addKeyValue("leaseExpiry", row.get("lease_expires_at"))
+                .addKeyValue("attemptNumber", row.get("attempt_count")).addKeyValue("dispatchVersion", row.get("dispatch_version"))
+                .addKeyValue("previousNextRunAt", row.get("next_run_at"));
+        if (status != JobStatus.PENDING && status != JobStatus.QUEUED && status != JobStatus.RETRY_WAIT) {
+            entry.log("Job cancellation conflict");
+            throw new CancellationConflict();
+        }
+        int changed = jdbc.update("""
+                UPDATE jobs SET status='CANCELLED', updated_at=statement_timestamp(), completed_at=statement_timestamp(),
+                    next_run_at=NULL, result=NULL, last_error=NULL, lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL
+                WHERE id=? AND status IN ('PENDING','QUEUED','RETRY_WAIT')
+                """, id);
+        if (changed != 1) throw new IllegalStateException("Cancellation state changed under lock");
+        var job = get(id);
+        entry.addKeyValue("status", job.status()).log("Job cancelled");
+        return job;
     }
 
     public JobResponse get(UUID id) {

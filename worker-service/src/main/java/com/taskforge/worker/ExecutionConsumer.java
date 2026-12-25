@@ -19,7 +19,11 @@ class ExecutionConsumer implements ChannelAwareMessageListener {
     private final HandlerRegistry handlers;
     private final WorkerIdentity worker;
 
-    ExecutionConsumer(DispatchMessage decoder, ExecutionStore store, HandlerRegistry handlers, WorkerIdentity worker) {
+    private final Heartbeats heartbeats;
+
+    ExecutionConsumer(DispatchMessage decoder, ExecutionStore store, HandlerRegistry handlers, WorkerIdentity worker,
+                      Heartbeats heartbeats) {
+        this.heartbeats = heartbeats;
         this.decoder = decoder;
         this.store = store;
         this.handlers = handlers;
@@ -63,7 +67,16 @@ class ExecutionConsumer implements ChannelAwareMessageListener {
         fields(event).addKeyValue("attemptNumber", claim.number()).addKeyValue("maxAttempts", claim.maxAttempts())
                 .addKeyValue("executionStatus", "RUNNING").log("Claim committed");
 
-        var outcome = ExecutionOutcome.execute(handlers.get(claim.type()), claim);
+        var watch = heartbeats.start(claim);
+        ExecutionOutcome outcome;
+        try (watch) {
+            outcome = ExecutionOutcome.execute(handlers.get(claim.type()), claim);
+        }
+        if (watch.lost()) {
+            fields(event).addKeyValue("attemptNumber", claim.number())
+                    .addKeyValue("executionStatus", "STALE_LEASE").log("Discarded stale result");
+            return;
+        }
         if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
         var completion = store.finish(claim, outcome);
         var entry = fields(event).addKeyValue("attemptNumber", claim.number())

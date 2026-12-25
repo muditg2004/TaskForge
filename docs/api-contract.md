@@ -1,6 +1,6 @@
 # Jobs API v1
 
-Management accepts JSON at http://127.0.0.1:8080/api/v1/jobs. Swagger UI is at /swagger-ui/index.html. New submissions return PENDING. Later reads and idempotent replays show the current state. Future jobs wait until PostgreSQL time reaches nextRunAt. At QUEUED, nextRunAt becomes null and attemptCount stays unchanged. A worker claim increments attemptCount and creates a RUNNING attempt. Poll GET by UUID for SUCCEEDED or FAILED. Cancellation is unavailable.
+Management accepts JSON at http://127.0.0.1:8080/api/v1/jobs. Swagger UI is at /swagger-ui/index.html. New submissions return PENDING. Later reads and idempotent replays show the current state. Future jobs wait until PostgreSQL time reaches nextRunAt. At QUEUED, nextRunAt becomes null and attemptCount stays unchanged. A worker claim increments attemptCount and creates a RUNNING attempt. Poll GET by UUID for SUCCEEDED, FAILED or CANCELLED.
 
 ## Submit
 
@@ -54,7 +54,26 @@ maxAttempts includes the first execution. With failUntilAttempt=2 and maxAttempt
 
 Poll the same job ID throughout. During RETRY_WAIT the failed attempt is already visible in history, lastError contains a sanitized description, nextRunAt is the earliest eligible time and completedAt and result are null. The default waits are 1, 2, 4, 8, 16, 32, then 60 seconds. Actual start times also include polling and delivery time. Only a successful claim increments attemptCount.
 
-Success clears lastError and nextRunAt, persists the final result and preserves earlier FAILED attempts. Invalid stored payloads, unclassified handler errors and exhausted retry budgets produce terminal FAILED with no nextRunAt. Both terminal states set completedAt. There are no worker heartbeats, expired lease recovery or cancellation. A lost worker can leave a RUNNING job.
+Success clears lastError and nextRunAt, persists the final result and preserves earlier FAILED attempts. Invalid stored payloads, unclassified handler errors and exhausted retry budgets produce terminal FAILED with no nextRunAt. All terminal states set completedAt.
+
+## Worker expiry and cancellation
+
+While a handler runs, the worker renews its lease. If ownership expires, management closes the attempt as ABANDONED with errorMessage "Worker lease expired". The finish time reflects recovery, which may be later than the worker's actual stop time. The job enters RETRY_WAIT if budget remains or FAILED when exhausted. A later successful attempt keeps the earlier history.
+
+```sh
+curl -i -X POST http://127.0.0.1:8080/api/v1/jobs/JOB_ID/cancel
+```
+
+Send no body. The endpoint returns the standard job representation on success.
+
+| State at lock acquisition | HTTP | Effect |
+| --- | --- | --- |
+| PENDING, QUEUED, RETRY_WAIT | 200 | Set CANCELLED, completedAt and updatedAt. Clear nextRunAt, result, lastError and lease fields. |
+| CANCELLED | 200 | Return the existing job unchanged, including its original completion timestamp. |
+| RUNNING, SUCCEEDED, FAILED | 409 | CANCELLATION_CONFLICT. Leave the job and any active handler untouched. |
+| Missing UUID | 404 | JOB_NOT_FOUND. |
+
+Cancellation preserves all attempts, including earlier failures. A worker that wins the claim race receives ownership and cancellation returns 409. If cancellation wins, the worker skips the message. The system cannot undo external effects already performed.
 
 ## Errors
 

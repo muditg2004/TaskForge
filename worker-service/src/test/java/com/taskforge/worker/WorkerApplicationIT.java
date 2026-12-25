@@ -38,7 +38,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 @Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-        properties = {"taskforge.retry.initial-delay-ms=250", "taskforge.retry.max-delay-ms=1000"})
+        properties = {"taskforge.retry.initial-delay-ms=250", "taskforge.retry.max-delay-ms=1000",
+                "taskforge.worker.lease-ms=3000", "taskforge.worker.heartbeat-ms=400"})
 class WorkerApplicationIT {
     private static final String QUEUE = JobExecutionRequested.QUEUE;
     private static final String DLQ = "taskforge.jobs.dlq";
@@ -222,6 +223,65 @@ class WorkerApplicationIT {
         assertThat(sql.queryForObject("""
                 SELECT max(started_at) < min(finished_at) FROM job_execution_attempts WHERE job_id IN (?,?)
                 """, Boolean.class, first.jobId(), second.jobId())).isTrue();
+    }
+
+    @Test
+    void renewsOnlyCurrentOwnership() throws Exception {
+        var event = demo(0);
+        var claim = store.claim(event).orElseThrow();
+        var wrong = new ExecutionStore.Claim(event, claim.type(), claim.payload(), 1, 3, UUID.randomUUID());
+        assertThat(store.renew(wrong)).isEmpty();
+        assertThat(store.renew(claim)).isPresent();
+        sql.update("UPDATE jobs SET lease_owner='other' WHERE id=?", event.jobId());
+        assertThat(store.renew(claim)).isEmpty();
+        sql.update("UPDATE jobs SET dispatch_version=2, attempt_count=2, lease_token=gen_random_uuid() WHERE id=?",
+                event.jobId());
+        assertThat(store.renew(claim)).isEmpty();
+        assertThat(store.finish(claim, ExecutionOutcome.demoFailure())).isEmpty();
+        assertThat(status(event)).isEqualTo("RUNNING");
+    }
+
+    @Test
+    void expiryIsCheckedAfterWaitingForJobLock() throws Exception {
+        var event = demo(0);
+        var claim = store.claim(event).orElseThrow();
+        sql.update("UPDATE jobs SET lease_expires_at=clock_timestamp()+interval '2 seconds' WHERE id=?", event.jobId());
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            var results = tx.execute(ignored -> {
+                sql.queryForObject("SELECT id FROM jobs WHERE id=? FOR UPDATE", UUID.class, event.jobId());
+                var renewal = pool.submit(() -> store.renew(claim).isEmpty());
+                var completion = pool.submit(() -> store.finish(claim, ExecutionOutcome.demoFailure()).isEmpty());
+                await().atMost(5, TimeUnit.SECONDS).until(() -> sql.queryForObject("""
+                        SELECT count(*) >= 2 FROM pg_stat_activity
+                        WHERE cardinality(pg_blocking_pids(pid)) > 0 AND datname=current_database()
+                        """, Boolean.class));
+                await().atMost(5, TimeUnit.SECONDS).until(() -> sql.queryForObject(
+                        "SELECT clock_timestamp() >= lease_expires_at FROM jobs WHERE id=?", Boolean.class, event.jobId()));
+                return java.util.List.of(renewal, completion);
+            });
+            for (var result : results) assertThat(result.get(5, TimeUnit.SECONDS)).isTrue();
+        }
+        assertThat(status(event)).isEqualTo("RUNNING");
+        assertThat(store.renew(claim)).isEmpty();
+    }
+
+    @Test
+    void liveHandlerOutlastsInitialLease() throws Exception {
+        var event = demo(4500);
+        rabbit.send(QUEUE, message(event));
+        await().atMost(10, TimeUnit.SECONDS).until(() -> Boolean.TRUE.equals(sql.queryForObject("""
+                SELECT status='RUNNING' AND lease_expires_at > updated_at + interval '3.5 seconds'
+                FROM jobs WHERE id=?
+                """, Boolean.class, event.jobId())));
+        finished(event, "SUCCEEDED");
+    }
+
+    @Test
+    void cancelledPublishedDispatchIsAcknowledgedWithoutClaim() throws Exception {
+        var event = demo(0);
+        sql.update("UPDATE jobs SET status='CANCELLED',completed_at=now() WHERE id=?", event.jobId());
+        sql.update("UPDATE outbox_events SET status='PUBLISHED',published_at=now() WHERE id=?", event.eventId());
+        verifyDuplicate(event, "CANCELLED", 0);
     }
 
     @AfterAll

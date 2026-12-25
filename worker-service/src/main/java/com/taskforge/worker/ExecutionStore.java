@@ -74,8 +74,29 @@ class ExecutionStore {
         return claimed;
     }
 
+    // Acquire the lock in a separate statement. A pre-lock WHERE expression
+    // may otherwise have been evaluated before waiting on another transaction.
+    private void lockJob(Claim claim) {
+        jdbc.query("SELECT id FROM jobs WHERE id = ? FOR UPDATE",
+                (rs, row) -> rs.getObject(1, UUID.class), claim.event().jobId());
+    }
+
+    @Transactional
+    public Optional<OffsetDateTime> renew(Claim claim) {
+        lockJob(claim);
+        return jdbc.query("""
+                UPDATE jobs SET lease_expires_at = clock_timestamp() + ? * interval '1 millisecond'
+                WHERE id = ? AND status = 'RUNNING' AND dispatch_version = ? AND attempt_count = ?
+                  AND lease_token = ? AND lease_owner = ? AND lease_expires_at > clock_timestamp()
+                RETURNING lease_expires_at
+                """, (rs, row) -> rs.getObject(1, OffsetDateTime.class), settings.leaseMs(),
+                claim.event().jobId(), claim.event().dispatchVersion(), claim.number(), claim.token(), worker.id())
+                .stream().findFirst();
+    }
+
     @Transactional
     public Optional<Completion> finish(Claim claim, ExecutionOutcome outcome) {
+        lockJob(claim);
         long delay = retryPolicy.delayFor(outcome, claim.number(), claim.maxAttempts());
         boolean retry = delay > 0;
         String attemptStatus = outcome.classification() == ExecutionOutcome.Classification.SUCCESS

@@ -27,6 +27,7 @@ taskforge:
     concurrency: ${WORKER_CONCURRENCY:4}
     prefetch: ${WORKER_PREFETCH:1}
     lease-ms: ${WORKER_LEASE_MS:30000}
+    heartbeat-ms: ${WORKER_HEARTBEAT_MS:5000}
   worker-id: ${WORKER_ID:${taskforge.generated-id}}
 management:
   endpoints:

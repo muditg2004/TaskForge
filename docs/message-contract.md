@@ -60,7 +60,11 @@ Workers parse raw JSON and require the six v1 fields, canonical UUIDs, positive 
 | Database exception or uncertain commit | Wait one second, then negatively acknowledge with requeue |
 | Interrupted handler | Restore interrupt status and negatively acknowledge with requeue |
 
-A requeued delivery verifies the database again. A committed RUNNING claim prevents a second execution. A crash between claim and completion, lost ownership or failed completion can therefore leave RUNNING indefinitely. Worker lease recovery and heartbeats are planned for Milestone 6. No cancellation is implemented.
+A requeued delivery verifies the database again. If a worker dies before committing a claim, redelivery can claim the job. After commit, duplicate messages observe RUNNING and are acknowledged. Heartbeats renew live claims. Management recovers expired claims from PostgreSQL independently of RabbitMQ. It records ABANDONED and either schedules a retry or exhausts the budget. A worker that resumes too late cannot renew or complete an expired claim.
+
+Cancellation keeps existing outbox rows. If publication has already happened or is still pending, a consumer verifies the event and acknowledges the CANCELLED job as stale without creating an attempt. A committed completion also survives a crash before ACK.
+
+A live heartbeat cannot detect every handler hang. Lease expiry establishes loss of authority, not physical termination. At-least-once delivery and possible overlapping execution mean external effects need independent idempotency. There is no exactly-once guarantee.
 
 A retryable execution failure with remaining budget leaves the job in RETRY_WAIT until the PostgreSQL deadline. The scheduler then issues a fresh eventId and increments dispatchVersion for the same jobId. Earlier deliveries cannot claim this newer version. In contrast, publication retries preserve all three identifiers.
 

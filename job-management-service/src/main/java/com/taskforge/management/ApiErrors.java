@@ -28,6 +28,11 @@ class ApiErrors {
         return problem(HttpStatus.NOT_FOUND, "JOB_NOT_FOUND", "Job not found.");
     }
 
+    @ExceptionHandler(JobService.CancellationConflict.class)
+    ProblemDetail cancellationConflict() {
+        return problem(HttpStatus.CONFLICT, "CANCELLATION_CONFLICT", "A running or completed job cannot be cancelled.");
+    }
+
     @ExceptionHandler(JobService.KeyConflict.class)
     ProblemDetail conflict() {
         return problem(HttpStatus.CONFLICT, "IDEMPOTENCY_CONFLICT", "Key already used with different input.");

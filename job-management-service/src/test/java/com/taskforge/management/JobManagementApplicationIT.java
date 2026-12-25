@@ -26,7 +26,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 @Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-        properties = {"taskforge.scheduler.enabled=false", "taskforge.outbox.enabled=false"})
+        properties = {"taskforge.recovery.enabled=false", "taskforge.scheduler.enabled=false", "taskforge.outbox.enabled=false"})
 class JobManagementApplicationIT {
     private static final String BASE = "/api/v1/jobs";
     private static final String DEMO = """

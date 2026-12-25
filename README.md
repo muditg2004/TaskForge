@@ -1,7 +1,7 @@
 # TaskForge
 Distributed job scheduling and execution platform built with Java, Spring Boot, PostgreSQL and RabbitMQ.
 
-## Milestone 5
+## Milestone 6
 
 Immediate and scheduled jobs run on independently scalable workers. Management accepts PENDING jobs, records QUEUED dispatch intent and publishes through the outbox. A worker claims the job as RUNNING, executes a predefined handler and commits SUCCEEDED, RETRY_WAIT or FAILED with its attempt history. QUEUED alone does not guarantee broker publication. See the [jobs API](docs/api-contract.md), [database schema](docs/database-schema.md) and [message contract](docs/message-contract.md).
 
@@ -23,7 +23,8 @@ Repeat the GET requests to inspect the final result and attempt. Management owns
 | WORKER_ENABLED | true | Start the manual-acknowledgement consumer |
 | WORKER_CONCURRENCY | 4 | Fixed consumers per replica, 1–64 |
 | WORKER_PREFETCH | 1 | Unacknowledged deliveries per consumer, 1–100 |
-| WORKER_LEASE_MS | 30000 | Claim duration, minimum 25000 ms for the 20-second demo limit plus headroom |
+| WORKER_LEASE_MS | 30000 | Worker ownership window, at least three heartbeat intervals |
+| WORKER_HEARTBEAT_MS | 5000 | Positive delay between renewals for active handlers |
 | RETRY_INITIAL_DELAY_MS | 1000 | Minimum wait after the first retryable execution failure |
 | RETRY_MAX_DELAY_MS | 60000 | Maximum execution backoff, at least the initial delay |
 
@@ -41,7 +42,20 @@ Invoke-RestMethod "$jobs/$($retry.id)"
 Invoke-RestMethod "$jobs/$($retry.id)/attempts"
 ```
 
-Outbox publication retries resend a single event without spending job attempts. Worker heartbeats, expired lease recovery and cancellation remain unavailable. A crash or uncertain completion can leave a job RUNNING until recovery is introduced in Milestone 6. Delivery is at least once with no exactly-once execution guarantee.
+Outbox publication retries resend a single event without spending job attempts. A worker heartbeat extends only a current, unexpired claim. If renewals stop, management records ABANDONED after expiry and applies the same attempt budget and backoff. Configure both services with the same retry settings.
+
+### Cancel a waiting job
+
+```powershell
+$due = [DateTime]::UtcNow.AddMinutes(5).ToString('o')
+$body = @{type='DEMO_TASK';payload=@{durationMs=100};scheduledAt=$due} | ConvertTo-Json
+$waiting = Invoke-RestMethod -Method Post -Uri $jobs -ContentType 'application/json' -Body $body
+Invoke-RestMethod -Method Post -Uri "$jobs/$($waiting.id)/cancel"
+```
+
+Cancellation is non-preemptive. It accepts PENDING, QUEUED and RETRY_WAIT jobs, and repeating it returns the same CANCELLED job. RUNNING, SUCCEEDED and FAILED return 409. Messages already in RabbitMQ can still arrive and will be acknowledged without execution.
+
+Delivery is at least once. Expiry proves loss of ownership, not that an old handler stopped. A hung handler can keep renewing. Use idempotency at external systems because database fencing cannot guarantee exactly-once execution or external effects.
 
 Delivery is at least once. See [architecture and trade-offs](docs/architecture.md) and the [eight milestones](docs/development-plan.md).
 
@@ -52,6 +66,9 @@ Compose reads these overrides from the environment or .env. Direct JVM launches 
 | Variable | Default | Meaning |
 | --- | ---: | --- |
 | SCHEDULER_ENABLED | true | Dispatch eligible jobs |
+| RECOVERY_ENABLED | true | Recover expired RUNNING claims |
+| RECOVERY_INTERVAL_MS | 1000 | Delay between recovery polls |
+| RECOVERY_BATCH_SIZE | 100 | Maximum expired jobs per transaction |
 | SCHEDULER_INTERVAL_MS | 1000 | Delay between scheduler polls |
 | SCHEDULER_BATCH_SIZE | 100 | Maximum jobs per transaction |
 | OUTBOX_ENABLED | true | Publish and reclaim outbox events |
@@ -62,7 +79,7 @@ Compose reads these overrides from the environment or .env. Direct JVM launches 
 | OUTBOX_INITIAL_RETRY_MS | 1000 | First retry delay |
 | OUTBOX_MAX_RETRY_MS | 60000 | Retry cap |
 
-Numeric values must be positive. The claim must exceed the confirmation timeout. Allow headroom for connecting and database writes. The retry cap must be at least the initial delay. Disable both pollers to inspect submissions in PENDING, or disable just the relay to inspect unpublished events.
+Numeric values must be positive. The claim must exceed the confirmation timeout. Allow headroom for connecting and database writes. The retry cap must be at least the initial delay. Disable scheduler and relay polling to inspect submissions in PENDING, or disable just the relay to inspect unpublished events.
 
 ## Run with Docker
 

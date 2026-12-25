@@ -49,8 +49,10 @@ class JobHandlerTest {
 
     @Test
     void settingsRequireBoundedConcurrencyAndLeaseHeadroom() {
-        assertThatThrownBy(() -> new WorkerSettings(true, 0, 1, 30000)).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new WorkerSettings(true, 4, 0, 30000)).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new WorkerSettings(true, 4, 1, 20000)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new WorkerSettings(true, 0, 1, 30000, 5000)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new WorkerSettings(true, 4, 0, 30000, 5000)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new WorkerSettings(true, 4, 1, 2999, 1000)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new WorkerSettings(true, 4, 1, 30000, 0)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(new WorkerSettings(true, 4, 1, 3000, 1000).leaseMs()).isEqualTo(3000);
     }
 }
